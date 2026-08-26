@@ -40,6 +40,9 @@ class ByTheBookStrategy(Strategy):
         super().__init__(profile, rng)
         self.book = book or OpponentBook()
         self.trials = trials
+        # Hero's own perceived range is needed several times per decision and
+        # costs a full range ranking, so it is computed once per game position.
+        self._hero_range_cache: Tuple[Optional[tuple], Optional[HandRange]] = (None, None)
 
     # ------------------------------------------------------------------ entry
     def decide(self, state: GameState) -> Decision:
@@ -424,6 +427,15 @@ class ByTheBookStrategy(Strategy):
 
     def _hero_range(self, state: GameState) -> HandRange:
         """The range hero's own line represents, from the opponents' point of view."""
+        key = (id(state), state.street, len(state.log), len(state.board))
+        cached_key, cached = self._hero_range_cache
+        if cached_key == key and cached is not None:
+            return cached
+        result = self._compute_hero_range(state)
+        self._hero_range_cache = (key, result)
+        return result
+
+    def _compute_hero_range(self, state: GameState) -> HandRange:
         base = assign_preflop_range(state, state.hero.seat, None)
         if state.street == PREFLOP or not base:
             return base

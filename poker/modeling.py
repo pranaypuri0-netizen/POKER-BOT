@@ -31,7 +31,7 @@ from .ranges import Combo, HandRange
 
 #: Runouts per narrowing step.  Enough to rank combos, cheap enough to do a
 #: few times per decision.
-NARROW_RUNOUTS = 24
+NARROW_RUNOUTS = 20
 
 
 @dataclass

@@ -45,6 +45,60 @@ class EquityResult:
         return f"{self.equity * 100:.1f}% (win {self.win * 100:.1f} / tie {self.tie * 100:.1f}, {kind})"
 
 
+
+# ---------------------------------------------------------------- score cache
+# One decision ranks the same combos against the same boards over and over --
+# once per candidate bet size, per narrowing step, per opponent.  Fixing the
+# runouts per board (rather than redrawing them) means those calls can share
+# both the runouts and the evaluated scores, which is worth an order of
+# magnitude.  Fixed runouts also act as common random numbers: candidate
+# actions are compared on the same futures, so the ranking between them is not
+# shuffled by sampling noise.
+_SCORE_CACHE: Dict[Tuple[int, ...], Dict[Combo, int]] = {}
+_RUNOUT_CACHE: Dict[Tuple, List[Tuple[int, ...]]] = {}
+_CACHE_LIMIT = 6000
+
+
+def clear_caches() -> None:
+    """Drop the memoised runouts and scores (between hands, or in tests)."""
+    _SCORE_CACHE.clear()
+    _RUNOUT_CACHE.clear()
+
+
+def _fixed_runouts(board: Sequence[int], dead: Sequence[int], count: int) -> List[Tuple[int, ...]]:
+    """A stable set of runouts for a board: enumerated when small, else sampled."""
+    board = tuple(board)
+    blocked = tuple(sorted(set(board) | set(dead)))
+    to_come = 5 - len(board)
+    if to_come <= 0:
+        return [()]
+    key = (board, blocked, count, to_come)
+    cached = _RUNOUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    deck = [c for c in FULL_DECK if c not in blocked]
+    if to_come == 1:
+        runouts = [(card,) for card in deck]
+    else:
+        local = random.Random(hash(key) & 0xFFFFFFFF)
+        runouts = [tuple(local.sample(deck, to_come)) for _ in range(count)]
+    if len(_RUNOUT_CACHE) > _CACHE_LIMIT:
+        _RUNOUT_CACHE.clear()
+    _RUNOUT_CACHE[key] = runouts
+    return runouts
+
+
+def _score_table(full_board: Sequence[int]) -> Dict[Combo, int]:
+    key = tuple(full_board)
+    table = _SCORE_CACHE.get(key)
+    if table is None:
+        if len(_SCORE_CACHE) > _CACHE_LIMIT:
+            _SCORE_CACHE.clear()
+        table = {}
+        _SCORE_CACHE[key] = table
+    return table
+
+
 def _runouts(board: Sequence[int], dead: Sequence[int]) -> List[Tuple[int, ...]]:
     blocked = set(board) | set(dead)
     remaining = [c for c in FULL_DECK if c not in blocked]
@@ -193,25 +247,23 @@ def range_equity_map(
 
     opponent_weights = [opponent.weight_of(c) for c in opponent_combos]
 
-    deck = [c for c in FULL_DECK if c not in blocked]
-    to_come = 5 - len(board)
-    if to_come == 0:
-        runouts: List[List[int]] = [[]]
-    elif to_come == 1:
-        runouts = [[card] for card in deck]  # only 44-46 turns/rivers: enumerate
-    else:
-        runouts = [rng.sample(deck, to_come) for _ in range(runout_samples)]
+    runouts = _fixed_runouts(board, dead, runout_samples)
 
     totals = {combo: 0.0 for combo in subject_combos}
     for runout in runouts:
-        full = board + runout
+        full = board + list(runout)
+        table = _score_table(full)
         runout_set = set(runout)
-        scored: List[Tuple[float, float]] = []  # (score, weight)
+        scored: List[Tuple[float, float]] = []
         live_weight = 0.0
         for combo, weight in zip(opponent_combos, opponent_weights):
             if combo[0] in runout_set or combo[1] in runout_set or weight <= 0:
                 continue
-            scored.append((evaluate([combo[0], combo[1]] + full), weight))
+            score = table.get(combo)
+            if score is None:
+                score = evaluate([combo[0], combo[1]] + full)
+                table[combo] = score
+            scored.append((score, weight))
             live_weight += weight
         if not scored:
             continue
@@ -224,7 +276,10 @@ def range_equity_map(
             if combo[0] in runout_set or combo[1] in runout_set:
                 totals[combo] += 0.5  # blocked runout: neutral, keeps scaling right
                 continue
-            score = evaluate([combo[0], combo[1]] + full)
+            score = table.get(combo)
+            if score is None:
+                score = evaluate([combo[0], combo[1]] + full)
+                table[combo] = score
             beaten = cumulative[bisect_left(scores, score)]
             tied = cumulative[bisect_right(scores, score)] - beaten
             totals[combo] += (beaten + tied * 0.5) / live_weight

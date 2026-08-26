@@ -586,12 +586,21 @@ def make_action(kind: ActionKind, amount: float = 0.0) -> Action:
 
 
 def clamp_to_legal(state: GameState, seat: int, kind: ActionKind, target: float) -> Optional[Action]:
-    """Snap a desired bet/raise onto the legal range, or ``None`` if illegal."""
+    """Snap a desired bet/raise onto the legal range, or ``None`` if illegal.
+
+    Amounts are rounded to a clean chip increment on the way -- nobody bets
+    10.73, and a tidy number is also harder to read information from.
+    """
     for option in state.legal_actions(seat):
         if option.kind != kind:
             continue
         if kind in (ActionKind.BET, ActionKind.RAISE):
             amount = max(option.min_amount, min(option.max_amount, target))
+            step = state.big_blind * (0.5 if amount < state.big_blind * 20 else 1.0)
+            if step > 0 and option.min_amount < option.max_amount:
+                rounded = round(amount / step) * step
+                if option.min_amount - 1e-9 <= rounded <= option.max_amount + 1e-9:
+                    amount = rounded
             return Action(kind, round(amount, 2))
         return Action(kind)
     return None

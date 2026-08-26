@@ -1,0 +1,144 @@
+# Poker bot
+
+A no-limit Texas Hold'em decision engine that plays by the book, explains every
+decision it makes, and is built so that a webcam front-end can be dropped in
+later without touching the poker.
+
+You feed it the cards and the betting; it tells you what to do and why.
+
+```
+$ python3 -m poker
+
+hand #1  --  hero is in the BTN with 100 behind
+your two cards (e.g. AhKd): AhKh
+  A♥ K♥
+P3 [UTG]: f
+P4 [HJ]: f
+P5 [CO]: r 3
+
+ACTION: raise to 9
+  hand: AKs
+  - AKs in the BTN (BUTTON), 100bb effective, 1 raise(s) and 0 limper(s) before hero
+  - facing a CUTOFF open; chart: three-bet 6%, call 8%
+  - AKs is a value three-bet here
+```
+
+Nothing outside the Python standard library is required.  Python 3.10 or newer.
+
+## Running it
+
+```bash
+python3 -m poker                       # 6-max, 100bb, 0.5/1 blinds
+python3 -m poker --players 9 --stack 60
+python3 -m poker --seed 7              # reproducible mixed strategies
+python3 -m pytest -q                   # the test suite
+python3 tools/selfplay.py --hands 300 --opponent mixed    # play it against bots
+```
+
+The bot drives the table itself: it knows the blinds, the positions, whose turn
+it is and which actions are legal, so all you type is what you see.
+
+| you type | means |
+| --- | --- |
+| `f` / `x` / `c` | fold / check / call |
+| `b 5` | bet 5 |
+| `r 12` | raise **to** 12, the way a poker room says it |
+| `allin` | the rest of the stack |
+| *enter* | on hero's turn, take the recommendation |
+| `why` / `ranges` / `reads` / `table` | reasoning, opponent ranges, stats, chip counts |
+
+## How it decides
+
+**Preflop is charted.** Opening, three-betting, four-betting, squeezing,
+isolating limpers and short-stack jamming all come from
+[`poker/charts.py`](poker/charts.py), keyed by position bucket.  The charts mix
+where real charts mix -- `AJs:0.5` means three-bet it half the time -- so the
+bot is not trivially readable.  Below 15bb it stops consulting charts written
+for 100bb and switches to jam-or-fold.
+
+**Postflop is priced, not charted.** For every legal action the engine builds
+the opponent's response and works out what the action is worth in chips:
+
+```
+EV(bet b) = P(fold) x pot
+          + P(call) x (equity vs the callers x (pot + b + calls) - b + future value)
+          + P(raise) x EV(best response to the raise)
+```
+
+The pieces behind that are the interesting part:
+
+- **Ranges, not guesses.** Each opponent starts on the chart range their preflop
+  line implies, then every action since narrows it.  A call keeps the part of
+  the range that beat the price it was offered; a bet keeps a polarised top and
+  bottom; a check keeps the middle and thins out the top.  "Top" always means
+  top *by equity on this board*, so the read is board aware.
+- **Minimum defence frequency.** Against a bet of `b` into `p` a player only
+  has to defend `p / (p + b)` of their range.  Assuming they defend more than
+  that is how bots talk themselves into bad bluffs, so the model does not.
+- **Range support.** A bet is only credible if the range making it holds enough
+  value hands to justify its bluffs -- at most `value x b/(p+b)` of them.  Bet
+  bigger than your range can support and the model has the opponent look you
+  up, which is what stops the engine inventing overbet shoves it cannot back.
+- **Equity realisation.** Raw equity assumes a free run to showdown.  Position,
+  stack depth, whether the hand is a draw and how many players are in all
+  change how much of it survives, and implied and reverse-implied odds are
+  priced separately on top.
+- **Bluff discipline.** A bet that is called by better is a bluff, and the bot
+  only bluffs with hands that have outs or blockers, at roughly the frequency
+  that keeps its betting range balanced.  Hands with showdown value check.
+
+Every one of those numbers is in the decision report, so you can disagree with
+it on the evidence.
+
+## Play styles
+
+The engine is one set of arithmetic driven by a `StyleProfile` -- a set of
+dials for thin value, bluff frequency, sizing, and how much aggression it
+respects:
+
+```python
+StyleProfile(name="by-the-book", value_threshold=0.55, bluff_ratio=1.0, ...)
+```
+
+`by-the-book` is implemented today.  **Aggressive** and **conservative** are the
+next step and are a matter of moving those dials, not writing a second bot --
+register a profile in `poker/strategy/base.py` and pass `--style` to the CLI.
+
+## Where the webcam goes
+
+The card reader replaces exactly one thing: the `ask_cards` prompts in
+[`poker/cli.py`](poker/cli.py).  Everything below that speaks in card integers
+and a `GameState`, so a vision layer only has to produce `[int]` card lists and
+call `state.apply(...)` with what it sees.  Nothing in the strategy layer knows
+or cares where the cards came from.
+
+## Layout
+
+| file | what it does |
+| --- | --- |
+| `poker/cards.py` | cards as ints, parsing, pretty printing |
+| `poker/evaluator.py` | 7-card hand evaluator (~320k hands/second) |
+| `poker/equity.py` | Monte-Carlo and exact equity, range-vs-range equity maps |
+| `poker/ranges.py` | range notation, weighted combos, the 169-hand grid |
+| `poker/preflop_strength.py` | generated all-in equity table (see `tools/`) |
+| `poker/charts.py` | the preflop book |
+| `poker/board.py` | board texture, made hands, draws, blockers |
+| `poker/gamestate.py` | seats, streets, betting rules, side pots |
+| `poker/opponent.py` | VPIP/PFR/aggression reads, preflop range assignment |
+| `poker/modeling.py` | street-by-street range narrowing |
+| `poker/strategy/engine.py` | the EV engine |
+| `poker/strategy/by_the_book.py` | the play style built on it |
+| `poker/cli.py` | the text interface |
+| `tools/selfplay.py` | plays the bot against scripted opponents |
+| `tools/gen_preflop_strength.py` | regenerates the equity table |
+
+## Accuracy notes
+
+The evaluator is checked against brute-force best-of-21 on random seven card
+hands.  Equity is validated against textbook matchups (AA vs KK 82%, 77 vs AKo
+55%, AKs vs a random hand 67%).  Preflop chart frequencies land near standard
+solver defaults (UTG 15%, CO 27%, BTN 42%; BB defends 45% against a button
+open).  Against scripted opponents over a few hundred hands the bot wins at
+roughly +980bb/100 against calling stations, +317 against maniacs and +226 at a
+mixed table -- big numbers, because those opponents are far worse than anyone
+you will actually play.

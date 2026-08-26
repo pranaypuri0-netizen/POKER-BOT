@@ -62,6 +62,34 @@ def _build_straight_table() -> List[int]:
 STRAIGHT_HIGH = _build_straight_table()
 
 
+def _build_pack_tables() -> tuple:
+    """mask -> its top N ranks already packed into the score's kicker slots.
+
+    Doing this with lookups instead of a loop is worth it: the evaluator is the
+    hottest function in the whole program by an order of magnitude.
+    """
+    pack5 = [0] * (1 << 13)
+    pack3 = [0] * (1 << 13)
+    pack2 = [0] * (1 << 13)
+    pack1 = [0] * (1 << 13)
+    for mask in range(1 << 13):
+        ranks = [rank for rank in range(12, -1, -1) if mask >> rank & 1]
+        value = 0
+        for slot in range(5):
+            value = value << 4 | (ranks[slot] if slot < len(ranks) else 0)
+        pack5[mask] = value
+        value = 0
+        for slot in range(3):
+            value = value << 4 | (ranks[slot] if slot < len(ranks) else 0)
+        pack3[mask] = value
+        pack2[mask] = pack3[mask] >> 4
+        pack1[mask] = pack3[mask] >> 8
+    return pack5, pack3, pack2, pack1
+
+
+PACK5, PACK3, PACK2, PACK1 = _build_pack_tables()
+
+
 def _top_ranks(mask: int, count: int) -> List[int]:
     """The ``count`` highest set rank bits, high first."""
     out: List[int] = []
@@ -82,9 +110,9 @@ def _score(category: int, kickers: Sequence[int]) -> int:
 
 def evaluate(cards: Sequence[int]) -> int:
     """Score the best five card hand inside ``cards`` (5, 6 or 7 cards)."""
-    rank_counts = [0] * 13
-    suit_counts = [0] * 4
-    suit_masks = [0] * 4
+    rank_counts = _ZERO_RANKS[:]
+    suit_counts = [0, 0, 0, 0]
+    suit_masks = [0, 0, 0, 0]
     rank_mask = 0
     for card in cards:
         rank = card >> 2
@@ -95,53 +123,63 @@ def evaluate(cards: Sequence[int]) -> int:
         rank_mask |= 1 << rank
 
     # A flush needs five of one suit, so at most one suit can qualify.
-    for suit in range(4):
-        if suit_counts[suit] >= 5:
-            flush_mask = suit_masks[suit]
-            straight_high = STRAIGHT_HIGH[flush_mask]
-            if straight_high >= 0:
-                return _score(STRAIGHT_FLUSH, (straight_high,))
-            return _score(FLUSH, _top_ranks(flush_mask, 5))
+    if suit_counts[0] >= 5 or suit_counts[1] >= 5 or suit_counts[2] >= 5 or suit_counts[3] >= 5:
+        for suit in range(4):
+            if suit_counts[suit] >= 5:
+                flush_mask = suit_masks[suit]
+                straight_high = STRAIGHT_HIGH[flush_mask]
+                if straight_high >= 0:
+                    return STRAIGHT_FLUSH << 20 | straight_high << 16
+                return FLUSH << 20 | PACK5[flush_mask]
 
     quads = -1
-    trips: List[int] = []
-    pairs: List[int] = []
+    trips = -1
+    trips2 = -1
+    pair = -1
+    pair2 = -1
     for rank in range(12, -1, -1):
         count = rank_counts[rank]
+        if count < 2:
+            continue
         if count == 4:
             quads = rank
         elif count == 3:
-            trips.append(rank)
-        elif count == 2:
-            pairs.append(rank)
+            if trips < 0:
+                trips = rank
+            elif trips2 < 0:
+                trips2 = rank
+        else:
+            if pair < 0:
+                pair = rank
+            elif pair2 < 0:
+                pair2 = rank
 
     if quads >= 0:
-        kicker = _top_ranks(rank_mask & ~(1 << quads), 1)[0]
-        return _score(FOUR_OF_A_KIND, (quads, kicker))
+        return FOUR_OF_A_KIND << 20 | quads << 16 | PACK1[rank_mask & ~(1 << quads)] << 12
 
-    if trips and (pairs or len(trips) > 1):
+    if trips >= 0 and (pair >= 0 or trips2 >= 0):
         # Second trips plays as the pair; only its top two cards can be used.
-        pair_rank = max(pairs[0] if pairs else -1, trips[1] if len(trips) > 1 else -1)
-        return _score(FULL_HOUSE, (trips[0], pair_rank))
+        kicker_pair = pair if pair > trips2 else trips2
+        return FULL_HOUSE << 20 | trips << 16 | kicker_pair << 12
 
     straight_high = STRAIGHT_HIGH[rank_mask]
     if straight_high >= 0:
-        return _score(STRAIGHT, (straight_high,))
+        return STRAIGHT << 20 | straight_high << 16
 
-    if trips:
-        kickers = _top_ranks(rank_mask & ~(1 << trips[0]), 2)
-        return _score(THREE_OF_A_KIND, [trips[0]] + kickers)
+    if trips >= 0:
+        return THREE_OF_A_KIND << 20 | trips << 16 | PACK2[rank_mask & ~(1 << trips)] << 8
 
-    if len(pairs) >= 2:
-        high, low = pairs[0], pairs[1]
-        kicker = _top_ranks(rank_mask & ~(1 << high) & ~(1 << low), 1)[0]
-        return _score(TWO_PAIR, (high, low, kicker))
+    if pair2 >= 0:
+        rest = rank_mask & ~(1 << pair) & ~(1 << pair2)
+        return TWO_PAIR << 20 | pair << 16 | pair2 << 12 | PACK1[rest] << 8
 
-    if pairs:
-        kickers = _top_ranks(rank_mask & ~(1 << pairs[0]), 3)
-        return _score(PAIR, [pairs[0]] + kickers)
+    if pair >= 0:
+        return PAIR << 20 | pair << 16 | PACK3[rank_mask & ~(1 << pair)] << 4
 
-    return _score(HIGH_CARD, _top_ranks(rank_mask, 5))
+    return HIGH_CARD << 20 | PACK5[rank_mask]
+
+
+_ZERO_RANKS = [0] * 13
 
 
 def category_of(score: int) -> int:
