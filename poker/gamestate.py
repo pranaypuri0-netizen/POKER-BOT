@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Dict, List, Optional, Sequence
 
-from .cards import cards_str
+from .cards import cards_str, chips
 
 PREFLOP, FLOP, TURN, RIVER, SHOWDOWN = 0, 1, 2, 3, 4
 STREET_NAMES = ["preflop", "flop", "turn", "river", "showdown"]
@@ -410,10 +410,15 @@ class GameState:
         pots: List[Dict[str, object]] = []
         while contributions:
             level = min(contributions.values())
-            eligible = [seat for seat in contributions if not self.players[seat].folded]
+            eligible = sorted(seat for seat in contributions if not self.players[seat].folded)
             amount = level * len(contributions)
             if amount > 0:
-                pots.append({"amount": amount, "eligible": sorted(eligible)})
+                # Layers with the same eligible players are one pot -- dead
+                # blinds should not show up as a string of tiny side pots.
+                if pots and pots[-1]["eligible"] == eligible:
+                    pots[-1]["amount"] += amount
+                else:
+                    pots.append({"amount": amount, "eligible": eligible})
             contributions = {seat: value - level for seat, value in contributions.items()
                              if value - level > 1e-9}
         return pots
@@ -422,7 +427,7 @@ class GameState:
     def summary(self) -> str:
         lines = [
             f"{STREET_NAMES[self.street]}  board: {cards_str(self.board) or '-'}  "
-            f"pot: {self.pot:g}  to call: {self.to_call(self.hero_seat):g}"
+            f"pot: {chips(self.pot)}  to call: {chips(self.to_call(self.hero_seat))}"
         ]
         for player in self.players:
             marker = "*" if player.is_hero else " "

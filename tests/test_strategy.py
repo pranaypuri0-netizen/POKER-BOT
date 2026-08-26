@@ -270,3 +270,35 @@ def test_refuses_without_hole_cards():
     state.hero.hole = []
     with pytest.raises(ValueError, match="hole cards"):
         bot().decide(state)
+
+
+# ------------------------------------------------------------- play styles
+def test_style_profile_is_a_real_extension_point():
+    """The dials have to actually move the play, or the seam is decoration.
+
+    Aggressive and conservative styles are meant to be built by moving these
+    numbers rather than by writing a second bot, so this checks that a profile
+    change alone is enough to change what the bot does.
+    """
+    from poker.strategy.base import BY_THE_BOOK, StyleProfile, get_style, register_style
+    from dataclasses import replace
+
+    timid = register_style(replace(
+        BY_THE_BOOK, name="test-timid", description="folds far too much",
+        value_threshold=0.90, bluff_quality_floor=1.0, bet_size=0.5,
+        call_margin=0.30, implied_odds_trust=0.0))
+    assert get_style("test-timid") is timid
+
+    state = cbet_spot("KsQd")
+    book_line = ByTheBookStrategy(BY_THE_BOOK, rng=random.Random(7)).decide(state)
+    timid_line = ByTheBookStrategy(timid, rng=random.Random(7)).decide(cbet_spot("KsQd"))
+    assert book_line.action.kind == ActionKind.BET
+    # A style that demands 90% equity to value bet and never bluffs must not bet.
+    assert timid_line.action.kind == ActionKind.CHECK
+
+
+def test_unknown_style_is_rejected_with_the_available_ones():
+    from poker.strategy.base import get_style
+
+    with pytest.raises(KeyError, match="by-the-book"):
+        get_style("no-such-style")

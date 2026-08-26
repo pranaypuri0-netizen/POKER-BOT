@@ -108,3 +108,15 @@ def cards_mask(cards: Iterable[int]) -> int:
     for card in cards:
         mask |= 1 << card
     return mask
+
+
+def chips(amount: float) -> str:
+    """Format a chip amount without lying about it.
+
+    ``f"{10.5:.2g}"`` renders as "10", which is a bad thing for a bet size to
+    do, so round to two decimals and drop trailing zeros instead.
+    """
+    rounded = round(float(amount) + 0.0, 2)
+    if rounded == int(rounded):
+        return str(int(rounded))
+    return f"{rounded:.2f}".rstrip("0").rstrip(".")

@@ -101,3 +101,25 @@ def test_pot_and_spr_track_through_streets():
     assert state.spr(1) == pytest.approx(97.0 / 6.5)
     with pytest.raises(ValueError):
         state.start_street(TURN, parse_cards("2h3h"))   # wrong number of cards
+
+
+def test_dead_blinds_do_not_become_separate_side_pots():
+    """Folded blinds contribute to the main pot, not to a string of tiny ones."""
+    state = six_max()
+    state.apply(Action(ActionKind.RAISE, 10))     # UTG
+    state.apply(Action(ActionKind.CALL))          # HJ
+    for _ in range(4):
+        state.apply(Action(ActionKind.FOLD))      # CO, BTN, SB, BB
+    pots = state.side_pots()
+    assert len(pots) == 1
+    assert pots[0]["amount"] == pytest.approx(21.5)
+    assert pots[0]["eligible"] == [2, 3]
+
+
+def test_chip_amounts_are_not_truncated():
+    from poker.cards import chips
+
+    assert chips(10.5) == "10.5"
+    assert chips(10.0) == "10"
+    assert chips(2.25) == "2.25"
+    assert chips(100) == "100"

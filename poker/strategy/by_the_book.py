@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .. import charts
 from ..board import TWO_PAIR_PLUS, analyze_board
+from ..cards import chips
 from ..gamestate import Action, ActionKind, GameState, PREFLOP, STREET_NAMES
 from ..modeling import replay
 from ..opponent import OpponentBook, assign_preflop_range
@@ -108,7 +109,7 @@ class ByTheBookStrategy(Strategy):
                 if chart.weight_of(combo) > 0 and self.rng.random() < chart.weight_of(combo):
                     size = (3.0 + len(limpers)) * big_blind * self.profile.preflop_size
                     reasoning.append(
-                        f"isolating {len(limpers)} limper(s): raise to {size:.2g} "
+                        f"isolating {len(limpers)} limper(s): raise to {chips(size)} "
                         f"(3bb + 1bb per limper) to play a bigger pot in position on them")
                     return self._raise(state, size, "isolate limpers", reasoning, code)
                 return self._check_or_fold(state, reasoning,
@@ -123,7 +124,7 @@ class ByTheBookStrategy(Strategy):
                 reasoning.append(
                     f"{code} is in the {bucket} opening range "
                     f"({opening.percent():.0f}% of hands): raise first in")
-                return self._raise(state, size, f"open to {size:.2g}", reasoning, code,
+                return self._raise(state, size, f"open to {chips(size)}", reasoning, code,
                                    frequency=weight)
             reasoning.append(f"{code} is outside the {bucket} opening range "
                              f"({opening.percent():.0f}%)")
@@ -194,7 +195,7 @@ class ByTheBookStrategy(Strategy):
             reasoning.append(f"{code} is a {kind} {label} here"
                              + (f" ({raise_weight * 100:.0f}% of the time)"
                                 if raise_weight < 0.999 else ""))
-            return self._raise(state, raise_to, f"{label} to {raise_to:.2g}", reasoning, code,
+            return self._raise(state, raise_to, f"{label} to {chips(raise_to)}", reasoning, code,
                                frequency=raise_weight)
         if call_weight > 0 and roll < raise_weight + call_weight * (1 - raise_weight):
             reasoning.append(f"{code} is a call"
@@ -241,7 +242,7 @@ class ByTheBookStrategy(Strategy):
             calling = charts.call_shove_range(effective_bb)
             if to_call >= state.hero.stack * 0.7:
                 reasoning.append(
-                    f"{effective_bb:.0f}bb and facing a raise of {to_call:.2g}: this is "
+                    f"{effective_bb:.0f}bb and facing a raise of {chips(to_call)}: this is "
                     f"effectively a stack-off decision")
                 if calling.weight_of(combo) > 0:
                     return self._call(state, reasoning, code)
@@ -260,7 +261,7 @@ class ByTheBookStrategy(Strategy):
         equity = hand_equity(hero.hole, state.board, list(villain_ranges.values()),
                              trials=self.trials, rng=self.rng).equity
         reasoning.append(
-            f"calling {to_call:.2g} into {pot_after:.2g} needs {required * 100:.1f}% equity; "
+            f"calling {chips(to_call)} into {chips(pot_after)} needs {required * 100:.1f}% equity; "
             f"hero has {equity * 100:.1f}% against their range")
         margin = self.profile.call_margin
         if equity >= required + margin:
@@ -285,7 +286,7 @@ class ByTheBookStrategy(Strategy):
 
         reasoning.append(f"{STREET_NAMES[state.street]}: {texture.describe()}")
         reasoning.append(
-            f"pot {situation.pot:.2g}, {situation.effective:.2g} behind "
+            f"pot {chips(situation.pot)}, {chips(situation.effective)} behind "
             f"(SPR {situation.spr:.1f}), hero is {'in' if situation.in_position else 'out of'} position")
 
         fold_biases = {seat: self.book.get(state.players[seat].name).fold_bias()
@@ -301,7 +302,7 @@ class ByTheBookStrategy(Strategy):
             pot_odds = call_detail["required_equity"]
             mdf = situation.pot / (situation.pot + situation.to_call) if situation.pot else 0.0
             reasoning.append(
-                f"facing {situation.to_call:.2g} into {situation.pot:.2g}: needs "
+                f"facing {chips(situation.to_call)} into {chips(situation.pot)}: needs "
                 f"{pot_odds * 100:.1f}% to call, hero has {situation.equity * 100:.1f}% "
                 f"(realisation {call_detail['realization']:.2f})")
             reasoning.append(
@@ -312,7 +313,7 @@ class ByTheBookStrategy(Strategy):
                 note += f", +{call_detail['implied_odds']:.2g} implied"
             candidates.append(Candidate(ev.clamp_to_legal(state, hero.seat, ActionKind.CALL, 0)
                                         or Action(ActionKind.CALL),
-                                        f"call {min(situation.to_call, hero.stack):.2g}",
+                                        f"call {chips(min(situation.to_call, hero.stack))}",
                                         call_ev, call_detail, note))
         else:
             check_ev, check_detail = ev.ev_of_check(situation, self.trials)
@@ -359,7 +360,7 @@ class ByTheBookStrategy(Strategy):
                     viable = False
             fraction = invested / situation.pot if situation.pot else 0.0
             label = (f"{'raise to' if kind == ActionKind.RAISE else 'bet'} "
-                     f"{action.amount:.2g} ({fraction * 100:.0f}% pot)")
+                     f"{chips(action.amount)} ({fraction * 100:.0f}% pot)")
             if action.amount >= hero.committed + hero.stack - 1e-6:
                 label += " ALL-IN"
             candidates.append(Candidate(action, label, bet_ev, detail, note, viable))
@@ -489,7 +490,7 @@ class ByTheBookStrategy(Strategy):
             return self._call(state, reasoning, code, frequency=frequency)
         if action.amount >= hero.committed + hero.stack - 1e-6:
             label += " ALL-IN"
-        return Decision(action=action, label=f"{kind.name.lower()} to {action.amount:.2g}",
+        return Decision(action=action, label=f"{kind.name.lower()} to {chips(action.amount)}",
                         reasoning=reasoning, hand_description=code, frequency=frequency)
 
     def _call(self, state: GameState, reasoning: List[str], code: str,
@@ -500,7 +501,7 @@ class ByTheBookStrategy(Strategy):
         action = ev.clamp_to_legal(state, hero.seat, ActionKind.CALL, amount)
         if action is None:
             return self._check_or_fold(state, reasoning, "nothing to call")
-        return Decision(action=action, label=f"call {amount:.2g}", reasoning=reasoning,
+        return Decision(action=action, label=f"call {chips(amount)}", reasoning=reasoning,
                         hand_description=code, frequency=frequency, equity=equity,
                         villain_ranges=ranges or {})
 

@@ -19,7 +19,7 @@ import random
 import sys
 from typing import Dict, List, Optional, Sequence
 
-from .cards import CardParseError, cards_pretty, parse_cards
+from .cards import CardParseError, cards_pretty, chips, parse_cards
 from .evaluator import describe as describe_hand, evaluate
 from .gamestate import (
     Action, ActionKind, FLOP, GameState, RIVER, STREET_BOARD_CARDS, STREET_NAMES, TURN,
@@ -222,7 +222,7 @@ class Session:
     def villain_turn(self, state: GameState, seat: int) -> None:
         player = state.players[seat]
         owed = state.to_call(seat)
-        hint = f"(owes {owed:g})" if owed > 0 else "(nothing to call)"
+        hint = f"(owes {chips(owed)})" if owed > 0 else "(nothing to call)"
         while True:
             raw = prompt(f"{player.name} [{player.position}] {hint}: ")
             if not raw:
@@ -278,7 +278,7 @@ class Session:
         print()
         if len(contesting) == 1:
             winner = contesting[0]
-            print(f"{winner.name} takes {state.pot:g} (everyone else folded)")
+            print(f"{winner.name} takes {chips(state.pot)} (everyone else folded)")
             winner.stack += state.pot
         else:
             hands = self.collect_showdown(state, contesting)
