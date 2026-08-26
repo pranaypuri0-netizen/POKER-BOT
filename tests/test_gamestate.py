@@ -1,9 +1,7 @@
 import pytest
 
 from poker.cards import parse_cards
-from poker.gamestate import (
-    Action, ActionKind, FLOP, GameState, PREFLOP, TURN, position_names,
-)
+from poker.gamestate import Action, ActionKind, FLOP, GameState, TURN, position_names
 
 
 def six_max(stacks=None):

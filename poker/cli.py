@@ -22,14 +22,15 @@ from typing import Dict, List, Optional, Sequence
 from .cards import CardParseError, cards_pretty, parse_cards
 from .evaluator import describe as describe_hand, evaluate
 from .gamestate import (
-    Action, ActionKind, FLOP, GameState, PREFLOP, RIVER, STREET_BOARD_CARDS,
-    STREET_NAMES, TURN,
+    Action, ActionKind, FLOP, GameState, RIVER, STREET_BOARD_CARDS, STREET_NAMES, TURN,
 )
 from .opponent import OpponentBook
 from .strategy.base import Decision, get_style
 from .strategy.by_the_book import ByTheBookStrategy
 
 STREET_ORDER = [FLOP, TURN, RIVER]
+#: Stands in for "this unseen hand won" when nobody's cards were entered.
+WINNING_SCORE = 1 << 30
 
 HELP = """
 commands while a hand is running
@@ -304,15 +305,13 @@ class Session:
                 print(f"    {cards_pretty(cards)} -- {describe_hand(hands[player.seat])}")
             else:
                 hands[player.seat] = None
-        if all(score is None for seat, score in hands.items()
-               if not state.players[seat].is_hero):
+        unknown = [seat for seat, score in hands.items()
+                   if score is None and not state.players[seat].is_hero]
+        if len(unknown) == len(hands) - 1:
+            # Nobody showed: just ask who won rather than guessing.
             answer = prompt("  did hero win? [y/N] ", "n")
             if not answer.lower().startswith("y"):
-                # Hero lost to an unknown hand: mark it as the winner.
-                for player in contesting:
-                    if not player.is_hero:
-                        hands[player.seat] = (hands.get(player.seat) or 0) or 1 << 30
-                        break
+                hands[unknown[0]] = WINNING_SCORE
         return hands
 
     def award(self, state: GameState, hands: Dict[int, Optional[int]]) -> None:

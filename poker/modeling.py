@@ -99,6 +99,21 @@ def replay(state: GameState) -> List[ActionContext]:
     return contexts
 
 
+def call_realization(bet: float, pot: float, street: int) -> float:
+    """How much of its raw equity a hand that calls ``bet`` gets to keep.
+
+    On the river the hand is turned face up and realises everything.  Earlier,
+    a caller still has to get through the streets in front of it, and the
+    bigger the bet the less of that equity survives -- which is exactly why a
+    large bet folds out hands that appear to have the price.
+    """
+    streets_left = max(0, 3 - street)
+    if streets_left <= 0:
+        return 1.0
+    size_ratio = bet / max(pot, 1e-9)
+    return max(0.60, min(0.92, 0.90 - 0.18 * size_ratio))
+
+
 # ------------------------------------------------------------------ slicing
 def rank_combos(
     subject: HandRange,
@@ -147,6 +162,7 @@ def continuing_range(
     mdf: float = 1.0,
     dead: Sequence[int] = (),
     fold_bias: float = 0.0,
+    realization: float = 1.0,
     rng: Optional[random.Random] = None,
 ) -> HandRange:
     """The part of ``villain`` that continues against a bet.
@@ -161,6 +177,12 @@ def continuing_range(
       automatically.  Defending much more than that against a big bet is how
       players lose money, so the model does not assume it.
 
+    ``realization`` is how much of its raw equity a calling hand can expect to
+    keep: calling out of position with two streets still to play is not the same
+    as turning a hand face up on the river, so the equity a hand needs to call
+    is ``price / realization``, not ``price``.  This is why big bets fold out
+    hands that look, on paper, like they had the odds.
+
     Whichever fraction is smaller is taken off the *top* of the range, ranked by
     equity against what hero's line represents, so the read stays board aware.
     """
@@ -171,18 +193,21 @@ def continuing_range(
     if total <= 0:
         return HandRange()
 
-    threshold = max(0.0, min(0.95, price))
+    threshold = max(0.0, min(0.95, price / max(0.35, realization)))
     priced_in = sum(villain.weight_of(combo) for combo, equity in ranked if equity >= threshold)
     fraction_by_price = priced_in / total
-    # A little slack above MDF: real ranges defend the hands just past the line.
-    fraction = min(fraction_by_price, mdf * 1.15)
+    # A touch of slack above MDF: real ranges defend the hands sitting on the line.
+    fraction = min(fraction_by_price, mdf * 1.05)
     fraction *= max(0.35, 1.0 - fold_bias)
     fraction = max(0.02, min(1.0, fraction))
 
+    # The cut is softened symmetrically around the target -- hands either side
+    # of the line continue half the time -- so blurring it does not quietly
+    # widen the range the way a one-sided band would.
     kept = HandRange()
     running = 0.0
-    hard_stop = fraction * total
-    soft_stop = min(1.0, fraction * 1.25) * total
+    hard_stop = fraction * 0.9 * total
+    soft_stop = min(1.0, fraction * 1.1) * total
     for combo, _ in ranked:
         weight = villain.weight_of(combo)
         if weight <= 0:
@@ -283,7 +308,10 @@ def infer_range(
             price = bet / (context.pot_before + 2 * bet) if bet else 0.0
             mdf = context.pot_before / (context.pot_before + bet) if bet else 1.0
             villain = continuing_range(villain, hero_slice, board, price, mdf=mdf, dead=dead,
-                                       fold_bias=fold_bias, rng=rng)
+                                       fold_bias=fold_bias,
+                                       realization=call_realization(bet, context.pot_before,
+                                                                    context.street),
+                                       rng=rng)
         elif kind.is_aggressive:
             size_ratio = context.bet_size / max(context.pot_before, 1e-9)
             # Bigger bets are more polarised: more nuts, more air, less middle.

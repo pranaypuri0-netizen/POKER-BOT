@@ -91,9 +91,16 @@ class Candidate:
     #: Named numbers behind the EV, shown when the user asks why.
     detail: Dict[str, float] = field(default_factory=dict)
     note: str = ""
+    #: False when discipline rules the action out regardless of its EV -- a
+    #: bluff with no equity, or turning a hand with showdown value into one.
+    #: Kept in the report so the reasoning is visible rather than silently
+    #: dropped.
+    viable: bool = True
 
     def __str__(self) -> str:
-        return f"{self.label:<16} EV {self.ev:+7.2f}" + (f"  {self.note}" if self.note else "")
+        mark = "" if self.viable else " [ruled out]"
+        return (f"{self.label:<16} EV {self.ev:+7.2f}{mark}"
+                + (f"  {self.note}" if self.note else ""))
 
 
 @dataclass
@@ -124,7 +131,7 @@ class Decision:
             lines.append(f"  - {reason}")
         if verbose and self.candidates:
             lines.append("  considered:")
-            for candidate in sorted(self.candidates, key=lambda c: -c.ev):
+            for candidate in sorted(self.candidates, key=lambda c: (not c.viable, -c.ev)):
                 lines.append(f"    {candidate}")
         return "\n".join(lines)
 

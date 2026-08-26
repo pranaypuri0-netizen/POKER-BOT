@@ -25,9 +25,9 @@ from ..board import AIR, HandAnalysis, MONSTER, TWO_PAIR_PLUS, analyze_board, an
 from ..equity import hand_equity, hand_potential
 from ..gamestate import Action, ActionKind, GameState
 from ..equity import range_equity_map
-from ..modeling import continuing_range, polarized_range, rank_combos
+from ..modeling import call_realization, continuing_range, polarized_range, rank_combos
 from ..ranges import HandRange
-from .base import Candidate, StyleProfile
+from .base import StyleProfile
 
 #: Bet sizes considered, as a fraction of the pot.
 BET_SIZES = (0.33, 0.55, 0.80, 1.25)
@@ -55,6 +55,10 @@ class Situation:
     equity: float
     analysis: HandAnalysis
     rng: random.Random
+    #: How much hero's whole range beats the opponents' on this board, as an
+    #: edge over 50%.  Positive means the board favours hero, which is what
+    #: makes betting a wide range -- air included -- correct.
+    range_advantage: float = 0.0
 
     @property
     def spr(self) -> float:
@@ -70,7 +74,7 @@ class Situation:
 
 
 # ---------------------------------------------------------------- realisation
-def equity_realization(situation: Situation, profile: StyleProfile) -> float:
+def equity_realization(situation: Situation) -> float:
     """How much of raw equity hero actually gets to keep.
 
     Raw equity assumes the hand runs to showdown for free.  It never does:
@@ -92,7 +96,6 @@ def equity_realization(situation: Situation, profile: StyleProfile) -> float:
         factor *= 0.94
     if situation.spr < 1.0:
         factor = 1.0 + (factor - 1.0) * 0.4             # short: little left to lose
-    del profile
     return max(0.78, min(1.10, factor))
 
 
@@ -216,7 +219,6 @@ def model_response(
     seat: int,
     bet: float,
     pot_before: float,
-    profile: StyleProfile,
     fold_bias: float = 0.0,
     hero_betting_range: Optional[HandRange] = None,
     call_amount: Optional[float] = None,
@@ -232,15 +234,20 @@ def model_response(
     if not villain:
         return Response(1.0, 0.0, 0.0, HandRange(), HandRange())
     call = bet if call_amount is None else max(0.0, call_amount)
-    offered = pot_before + bet          # what folding gives up
+    offered = pot_before + bet          # the pot villain is being offered
+    # Villain's price to call, and the share of their range they have to defend
+    # so that hero's bluffs -- which risk ``bet`` to win ``pot_before`` -- do not
+    # print automatically.
     price = call / (offered + call) if call > 0 else 0.0
-    mdf = offered / (offered + call) if call > 0 else 1.0
+    mdf = pot_before / (pot_before + bet) if bet > 0 else 1.0
     hero_range = hero_betting_range if hero_betting_range is not None else situation.hero_range
     dead = situation.hole + situation.board
     total = villain.total_weight() or 1.0
 
+    realization = call_realization(bet, pot_before, situation.state.street)
     continuing = continuing_range(villain, hero_range, situation.board, price, mdf=mdf,
-                                  dead=dead, fold_bias=fold_bias, rng=situation.rng)
+                                  dead=dead, fold_bias=fold_bias, realization=realization,
+                                  rng=situation.rng)
 
     # --- can hero's range actually support a bet this big? ------------------
     # At a bet of b into p a balanced range can carry bluffs equal to
@@ -254,7 +261,7 @@ def model_response(
             relaxed = min(1.0, mdf / max(0.15, support))
             continuing = continuing_range(villain, hero_range, situation.board, price,
                                           mdf=relaxed, dead=dead, fold_bias=fold_bias,
-                                          rng=situation.rng)
+                                          realization=realization, rng=situation.rng)
 
     continue_weight = continuing.total_weight()
     fold = max(0.0, min(0.97, 1.0 - continue_weight / total))
@@ -270,7 +277,6 @@ def model_response(
                          if w - raising.weight_of(c) > 1e-9})
     call_p = max(0.0, calling.total_weight() / total)
     raise_p = max(0.0, raise_weight / total)
-    del profile
     return Response(fold, call_p, raise_p, calling, raising)
 
 
@@ -337,7 +343,7 @@ def ev_of_bet(
     represented = representing_range(situation, bet, pot, is_raise, hero_betting_range,
                                      call_amount=min(calls_owed.values(), default=bet))
     responses = {
-        seat: model_response(situation, seat, bet, pot, profile,
+        seat: model_response(situation, seat, bet, pot,
                              fold_biases.get(seat, 0.0), represented,
                              call_amount=calls_owed[seat])
         for seat in situation.villains
@@ -395,7 +401,7 @@ def ev_of_bet(
             ev += probability * max(-bet, call_branch)
         else:
             final_pot = pot + bet + extra_in
-            realization = equity_realization(situation, profile) if situation.streets_left else 1.0
+            realization = equity_realization(situation) if situation.streets_left else 1.0
             # Chips still behind are worth something: an edge over the calling
             # range keeps paying on later streets.  Without this the engine
             # would rather shove now than bet small and keep worse hands in.
@@ -425,7 +431,7 @@ def ev_of_call(situation: Situation, profile: StyleProfile,
     pot_after = situation.pot + call_amount
     # Hero only reaches showdown against hands that were willing to bet.
     equity = _equity_against(situation, list(situation.villain_ranges.values()), trials)
-    realization = equity_realization(situation, profile)
+    realization = equity_realization(situation)
     raw = equity * realization * pot_after - call_amount
     implied = implied_odds_bonus(situation, profile, call_amount)
     reverse = reverse_implied_penalty(situation, call_amount)
@@ -440,11 +446,11 @@ def ev_of_call(situation: Situation, profile: StyleProfile,
     }
 
 
-def ev_of_check(situation: Situation, profile: StyleProfile,
+def ev_of_check(situation: Situation,
                 trials: int = DECISION_TRIALS) -> Tuple[float, Dict[str, float]]:
     """EV of checking: hero's realised share of the pot as it stands."""
     equity = _equity_against(situation, list(situation.villain_ranges.values()), trials)
-    realization = equity_realization(situation, profile)
+    realization = equity_realization(situation)
     # Checking does not win the pot outright, but it does keep hero's share of
     # it alive at no cost -- and it keeps a weak hand out of a raise.
     return equity * realization * situation.pot, {
@@ -479,11 +485,21 @@ def bluff_quality(situation: Situation) -> float:
         score += 0.10
     if analysis.is_made:
         score -= 0.35  # showdown value: betting turns it into a bluff for nothing
+    # On a board that hits hero's range much harder than the opponent's, the
+    # whole range gets to bet -- that is what a range advantage buys.
+    score += max(0.0, situation.range_advantage) * 1.2
     return max(0.0, min(1.0, score))
 
 
 def balanced_bluff_frequency(bet: float, pot: float) -> float:
     """The bluff-to-value ratio that makes a bluff-catcher indifferent."""
+    if bet <= 0:
+        return 0.0
+    return bet / (pot + bet)
+
+
+def required_bluff_success(bet: float, pot: float) -> float:
+    """How often a bluff of this size has to work just to break even."""
     if bet <= 0:
         return 0.0
     return bet / (pot + bet)
@@ -548,7 +564,33 @@ def build_situation(
         rng=rng,
     )
     situation.equity = _equity_against(situation, list(villain_ranges.values()), trials)
+    situation.range_advantage = _range_advantage(situation)
     return situation
+
+
+def _range_advantage(situation: Situation) -> float:
+    """Hero's range equity against the opponents' ranges, minus 50%."""
+    if not situation.board or not situation.hero_range:
+        return 0.0
+    pool = HandRange()
+    for candidate in situation.villain_ranges.values():
+        pool = pool.union(candidate)
+    if not pool:
+        return 0.0
+    equities = range_equity_map(situation.hero_range, pool, situation.board,
+                                dead=situation.hole + situation.board,
+                                runout_samples=16, rng=situation.rng)
+    if not equities:
+        return 0.0
+    weight_total = 0.0
+    weighted = 0.0
+    for combo, equity in equities.items():
+        weight = situation.hero_range.weight_of(combo)
+        weighted += equity * weight
+        weight_total += weight
+    if weight_total <= 0:
+        return 0.0
+    return weighted / weight_total - 0.5
 
 
 def _hero_in_position(state: GameState, villains: Sequence[int]) -> bool:

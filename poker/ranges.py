@@ -23,7 +23,7 @@ import re
 from typing import Dict, Iterable, Iterator, List, Sequence, Tuple
 
 from .cards import RANK_CHARS, card_str, parse_cards
-from .preflop_strength import HAND_EQUITY_VS_RANDOM, HAND_STRENGTH_ORDER
+from .preflop_strength import HAND_EQUITY_VS_RANDOM
 
 Combo = Tuple[int, int]
 

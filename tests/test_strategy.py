@@ -48,12 +48,11 @@ def test_opens_premiums_and_folds_trash_from_early_position():
 
 
 def test_button_opens_much_wider_than_under_the_gun():
-    hand = "K9o"
+    # K9o is a fold under the gun and a routine steal on the button.
     early = fold_to(table("Kd9c", hero_seat=2), 2)
     late = fold_to(table("Kd9c", hero_seat=5), 5)
     assert bot().decide(early).action.kind == ActionKind.FOLD
     assert bot().decide(late).action.kind in (ActionKind.BET, ActionKind.RAISE)
-    del hand
 
 
 def test_three_bets_aces_and_folds_junk_to_an_open():
@@ -197,3 +196,62 @@ def test_decision_report_explains_itself():
     assert "equity" in report
     assert decision.reasoning
     assert decision.candidates
+
+
+# ------------------------------------------------------- the response model
+def cbet_spot(hole):
+    """Hero opens the button, the big blind calls and checks a dry K-high flop."""
+    state = table(hole, hero_seat=5)
+    fold_to(state, 5)
+    state.apply(Action(ActionKind.RAISE, 2.5))
+    state.apply(Action(ActionKind.FOLD))
+    state.apply(Action(ActionKind.CALL))
+    state.start_street(FLOP, parse_cards("Kd8c3h"))
+    state.apply(Action(ActionKind.CHECK))
+    return state
+
+
+def bet_candidates(decision):
+    """Candidate bets keyed by the chips invested, smallest first."""
+    bets = [c for c in decision.candidates
+            if c.action.kind in (ActionKind.BET, ActionKind.RAISE)]
+    return sorted(bets, key=lambda c: c.action.amount)
+
+
+def test_bigger_bets_get_more_folds_and_worse_calls():
+    """The heart of the response model, in one assertion.
+
+    A bigger bet has to fold out more of the range (minimum defence frequency),
+    and what is left calling has to be stronger -- so hero's equity against the
+    callers must fall as the size goes up.  If this ever inverts, the engine
+    will start inventing overbets that get called by worse.
+    """
+    decision = bot(seed=7).decide(cbet_spot("KsQd"))
+    bets = bet_candidates(decision)
+    assert len(bets) >= 3
+    folds = [c.detail["fold_equity"] for c in bets]
+    called = [c.detail["equity_when_called"] for c in bets]
+    assert folds == sorted(folds), folds
+    assert called[-1] < called[0], called
+    # A small bet folds out only a small slice of the range.
+    assert 0.0 < bets[0].detail["fold_equity"] < 0.5
+
+
+def test_sizes_top_pair_small_on_a_dry_board():
+    # Nothing worse calls an overbet on K83 rainbow, so the value bet is small.
+    decision = bot(seed=7).decide(cbet_spot("KsQd"))
+    assert decision.action.kind == ActionKind.BET
+    assert decision.action.amount < cbet_spot("KsQd").pot
+
+
+def test_bluffs_are_mixed_not_automatic():
+    """With air the bot should sometimes bet and sometimes give up."""
+    labels = {bot(seed=seed).decide(cbet_spot("Qc4c")).action.kind for seed in range(12)}
+    assert len(labels) > 1, "a balanced range does not do the same thing every time"
+
+
+def test_rejected_bluffs_are_reported_with_a_reason():
+    decision = bot(seed=3).decide(cbet_spot("Qc4c"))
+    rejected = [c for c in decision.candidates if not c.viable]
+    for candidate in rejected:
+        assert candidate.note

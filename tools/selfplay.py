@@ -31,9 +31,12 @@ from poker.gamestate import (  # noqa: E402
     Action, ActionKind, FLOP, GameState, RIVER, STREET_BOARD_CARDS, TURN,
 )
 from poker.opponent import OpponentBook  # noqa: E402
-from poker.ranges import HandRange, hand_code  # noqa: E402
+from poker.ranges import HandRange  # noqa: E402
 from poker.strategy.base import get_style  # noqa: E402
+from poker.gamestate import position_names  # noqa: E402
 from poker.strategy.by_the_book import ByTheBookStrategy  # noqa: E402
+
+POSITIONS = {n: position_names(n) for n in range(2, 11)}
 
 STREETS = [FLOP, TURN, RIVER]
 TOP_TEN = HandRange.parse("top 10%")
@@ -97,9 +100,12 @@ def random_bot(state: GameState, seat: int, rng: random.Random) -> Action:
 OPPONENTS = {"station": station, "nit": nit, "maniac": maniac, "random": random_bot}
 
 
-def play_hand(bot, policies, stacks, blinds, hero_index, rng, book=None) -> List[float]:
+def play_hand(bot, policies, stacks, blinds, hero_index, rng, book=None,
+              button_offset: int = 0) -> List[float]:
     count = len(stacks)
-    order = [(hero_index + i) % count for i in range(count)]  # rotate the button
+    # Rotate the seating each hand so hero plays every position in turn --
+    # without this the bot only ever gets measured from the small blind.
+    order = [(button_offset + i) % count for i in range(count)]
     names = [f"P{i}" for i in order]
     seat_stacks = [stacks[i] for i in order]
     hero_seat = order.index(hero_index)
@@ -165,6 +171,8 @@ def main() -> None:
     parser.add_argument("--stack", type=float, default=100.0)
     parser.add_argument("--trials", type=int, default=500)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--by-position", action="store_true",
+                        help="break the win rate down by hero's seat")
     parser.add_argument("--style", default="by-the-book")
     args = parser.parse_args()
 
@@ -180,11 +188,16 @@ def main() -> None:
     stacks = [args.stack] * args.players
     profit = 0.0
     history: List[float] = []
+    positions: Dict[str, List[float]] = {}
     for hand in range(1, args.hands + 1):
         before = stacks[0]
-        stacks = play_hand(bot, policies, stacks, (0.5, 1.0), 0, rng, book)
+        # hero sits at the seat whose rotated index lands on 0
+        seat_name = POSITIONS[args.players][(-(hand % args.players)) % args.players]
+        stacks = play_hand(bot, policies, stacks, (0.5, 1.0), 0, rng, book,
+                           button_offset=hand % args.players)
         profit += stacks[0] - before
         history.append(stacks[0] - before)
+        positions.setdefault(seat_name, []).append(stacks[0] - before)
         # Reset to even stacks so one cooler does not distort the sample.
         stacks = [args.stack] * args.players
         if hand % 25 == 0:
@@ -195,6 +208,11 @@ def main() -> None:
     stderr = (variance / args.hands) ** 0.5
     print(f"\nvs {args.opponent}, {args.players}-handed, {args.hands} hands")
     print(f"  win rate {mean * 100:+.1f} bb/100  (+/- {stderr * 100 * 1.96:.1f} at 95%)")
+    if args.by_position:
+        for name, values in sorted(positions.items(),
+                                   key=lambda item: -sum(item[1]) / len(item[1])):
+            average = sum(values) / len(values)
+            print(f"    {name:7s} n={len(values):5d}  {average * 100:+8.1f} bb/100")
     for name in sorted(book.models):
         print("  read: " + book.get(name).describe())
 

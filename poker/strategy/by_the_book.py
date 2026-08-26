@@ -307,7 +307,7 @@ class ByTheBookStrategy(Strategy):
                                         f"call {min(situation.to_call, hero.stack):.2g}",
                                         call_ev, call_detail, note))
         else:
-            check_ev, check_detail = ev.ev_of_check(situation, profile, self.trials)
+            check_ev, check_detail = ev.ev_of_check(situation, self.trials)
             candidates.append(Candidate(Action(ActionKind.CHECK), "check", check_ev,
                                         check_detail, "keep the pot small, realise equity"))
 
@@ -328,23 +328,33 @@ class ByTheBookStrategy(Strategy):
             label_kind = "value" if is_value else "bluff"
             note = (f"{detail['fold_equity'] * 100:.0f}% fold equity, "
                     f"{equity_called * 100:.0f}% when called ({label_kind})")
+            viable = True
             if not is_value:
+                # This bet is called only by better, so it is a bluff.  A bluff
+                # needs a hand that wants to fold out equity it is behind to,
+                # and it has to stay inside a balanced frequency.
                 allowed = ev.balanced_bluff_frequency(invested, situation.pot) * profile.bluff_ratio
-                if quality < profile.bluff_quality_floor:
-                    note += " - hand is too poor a bluffing candidate"
-                    bet_ev -= abs(bet_ev) + 1e6  # keep it visible but never chosen
+                # A small bluff has to work far less often than a big one, so
+                # it can be made with a weaker hand.  Scaling the bar by the
+                # break-even frequency is what lets the bot bet a third of the
+                # pot with air and still refuse to shove with it.
+                floor = profile.bluff_quality_floor * (
+                    ev.required_bluff_success(invested, situation.pot) / 0.5)
+                if quality < floor:
+                    note += f" - needs to work {ev.required_bluff_success(invested, situation.pot) * 100:.0f}%; too poor a bluffing candidate"
+                    viable = False
                 elif analysis.is_made and analysis.bucket >= TWO_PAIR_PLUS:
                     note += " - has showdown value, betting turns it into a bluff"
-                    bet_ev -= abs(bet_ev) + 1e6
+                    viable = False
                 elif self.rng.random() > min(1.0, allowed + quality * 0.35):
-                    note += f" - balanced bluff frequency for this size is {allowed * 100:.0f}%"
-                    bet_ev -= abs(bet_ev) + 1e6
+                    note += f" - balanced bluff frequency at this size is {allowed * 100:.0f}%"
+                    viable = False
             fraction = invested / situation.pot if situation.pot else 0.0
             label = (f"{'raise to' if kind == ActionKind.RAISE else 'bet'} "
                      f"{action.amount:.2g} ({fraction * 100:.0f}% pot)")
             if action.amount >= hero.committed + hero.stack - 1e-6:
                 label += " ALL-IN"
-            candidates.append(Candidate(action, label, bet_ev, detail, note))
+            candidates.append(Candidate(action, label, bet_ev, detail, note, viable))
 
         # ---- commitment: with a big hand and a low SPR, get the money in
         if (situation.spr < 1.2 and situation.equity >= profile.stack_off_threshold
@@ -363,7 +373,7 @@ class ByTheBookStrategy(Strategy):
             action=best.action,
             label=best.label,
             reasoning=reasoning,
-            candidates=[c for c in candidates if c.ev > -1e5],
+            candidates=candidates,
             equity=situation.equity,
             hand_description=analysis.describe(),
             villain_ranges=self._range_summary(state, villain_ranges),
@@ -389,8 +399,8 @@ class ByTheBookStrategy(Strategy):
 
     # --------------------------------------------------------------- helpers
     def _choose(self, candidates: List[Candidate]) -> Candidate:
-        viable = [c for c in candidates if c.ev > -1e5] or candidates
-        return max(viable, key=lambda c: c.ev)
+        allowed = [c for c in candidates if c.viable] or candidates
+        return max(allowed, key=lambda c: c.ev)
 
     def _explain_choice(self, situation, best: Candidate, analysis) -> str:
         if best.action.kind == ActionKind.FOLD:

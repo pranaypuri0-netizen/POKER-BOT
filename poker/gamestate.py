@@ -87,8 +87,6 @@ def position_names(num_players: int) -> List[str]:
 #: How late a seat acts *postflop*: 0.0 = small blind (first), 1.0 = button (last).
 def positional_index(seat_position: str, num_players: int) -> float:
     names = position_names(num_players)
-    order = names[2:] + names[:2] if num_players > 2 else ["BTN/SB", "BB"]
-    del order
     try:
         return names.index(seat_position) / max(1, len(names) - 1)
     except ValueError:

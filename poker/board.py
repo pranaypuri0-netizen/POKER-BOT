@@ -199,13 +199,11 @@ def analyze_hand(hole: Sequence[int], board: Sequence[int]) -> HandAnalysis:
     hole = list(hole)
     board = list(board)
     if not board:
-        score = evaluate(hole + [0]) if False else 0
-        rank_a, rank_b = hole[0] >> 2, hole[1] >> 2
-        return HandAnalysis(
-            score=0,
-            category=PAIR if rank_a == rank_b else 0,
-            bucket=STRONG_PAIR if rank_a == rank_b else AIR,
-        )
+        # Preflop there is no board to classify against; a pocket pair is the
+        # only "made" hand there is.
+        paired = hole[0] >> 2 == hole[1] >> 2
+        return HandAnalysis(score=0, category=PAIR if paired else 0,
+                            bucket=STRONG_PAIR if paired else AIR)
 
     score = evaluate(hole + board)
     category = category_of(score)
@@ -231,7 +229,7 @@ def analyze_hand(hole: Sequence[int], board: Sequence[int]) -> HandAnalysis:
         elif suit_counts[suit] == 3 and hole_in_suit >= 1 and len(board) == 3:
             analysis.backdoor_flush = True
 
-    straight_outs, open_ended, gutshot, backdoor = _straight_draws(hole, board)
+    open_ended, gutshot, backdoor = _straight_draws(hole, board)
     analysis.open_ended = open_ended
     analysis.gutshot = gutshot and not open_ended
     analysis.backdoor_straight = backdoor and not (open_ended or gutshot)
@@ -266,8 +264,6 @@ def analyze_hand(hole: Sequence[int], board: Sequence[int]) -> HandAnalysis:
     if analysis.bucket == AIR and analysis.overcards and not analysis.has_draw:
         outs += 3 * analysis.overcards
     analysis.outs = outs
-    del straight_outs
-
     analysis.blockers = _blockers(hole, board, texture)
     return analysis
 
@@ -302,13 +298,17 @@ def _uses_both(hole: Sequence[int], board: Sequence[int], score: int) -> bool:
     return score > evaluate(list(board))
 
 
-def _straight_draws(hole: Sequence[int], board: Sequence[int]) -> Tuple[int, bool, bool, bool]:
-    """(outs, open_ended, gutshot, backdoor) for straight draws only."""
+def _straight_draws(hole: Sequence[int], board: Sequence[int]) -> Tuple[bool, bool, bool]:
+    """``(open_ended, gutshot, backdoor)`` -- straight draws only.
+
+    Counted by dealing every remaining card rather than by pattern matching, so
+    odd shapes (double gutshots, a board that already holds four to a straight)
+    come out right without a table of special cases.
+    """
     if len(board) >= 5:
-        return 0, False, False, False
-    current = category_of(evaluate(list(hole) + list(board)))
-    if current >= STRAIGHT:
-        return 0, False, False, False
+        return False, False, False
+    if category_of(evaluate(list(hole) + list(board))) >= STRAIGHT:
+        return False, False, False
     known = set(hole) | set(board)
     improving = 0
     for card in FULL_DECK:
@@ -317,19 +317,18 @@ def _straight_draws(hole: Sequence[int], board: Sequence[int]) -> Tuple[int, boo
         if category_of(evaluate(list(hole) + list(board) + [card])) == STRAIGHT:
             improving += 1
     ranks_hitting = improving / 4.0
-    open_ended = ranks_hitting >= 1.75  # two distinct ranks complete it
+    open_ended = ranks_hitting >= 1.75      # two distinct ranks complete it
     gutshot = 0 < ranks_hitting < 1.75
     backdoor = False
     if not open_ended and not gutshot and len(board) == 3:
-        all_ranks = sorted({c >> 2 for c in list(hole) + list(board)})
+        # Three to a straight inside one five-rank window, using a hole card.
+        all_ranks = {c >> 2 for c in list(hole) + list(board)}
         for low in range(0, 9):
             window = set(range(low, low + 5))
-            if len(set(all_ranks) & window) >= 3 and len({r for r in hole if True}) >= 0:
-                hole_in_window = sum(1 for c in hole if (c >> 2) in window)
-                if hole_in_window >= 1 and len(set(all_ranks) & window) >= 3:
-                    backdoor = True
-                    break
-    return improving, open_ended, gutshot, backdoor
+            if len(all_ranks & window) >= 3 and any((c >> 2) in window for c in hole):
+                backdoor = True
+                break
+    return open_ended, gutshot, backdoor
 
 
 def _blockers(hole: Sequence[int], board: Sequence[int], texture: BoardTexture) -> List[str]:
