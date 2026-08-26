@@ -25,10 +25,19 @@ ACTION: raise to 9
 
 Nothing outside the Python standard library is required.  Python 3.10 or newer.
 
+## Two copies of the same code
+
+`pokerbot.py` is the whole engine in one file -- paste it into a single `.py`
+and run it.  The `poker/` package is the same code split into modules, and it is
+what the tests and tools import.  The single file is generated from the package
+by `tools/build_single_file.py`, so the two never drift; rerun that after
+changing the package rather than editing `pokerbot.py` by hand.
+
 ## Running it
 
 ```bash
-python3 -m poker                       # 6-max, 100bb, 0.5/1 blinds
+python3 pokerbot.py                    # the single-file version
+python3 -m poker                       # the package -- identical behaviour
 python3 -m poker --players 9 --stack 60
 python3 -m poker --seed 7              # reproducible mixed strategies
 python3 -m pytest -q                   # the test suite
