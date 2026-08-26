@@ -132,13 +132,36 @@ or cares where the cards came from.
 | `tools/selfplay.py` | plays the bot against scripted opponents |
 | `tools/gen_preflop_strength.py` | regenerates the equity table |
 
-## Accuracy notes
+## Does it work?
 
-The evaluator is checked against brute-force best-of-21 on random seven card
-hands.  Equity is validated against textbook matchups (AA vs KK 82%, 77 vs AKo
-55%, AKs vs a random hand 67%).  Preflop chart frequencies land near standard
-solver defaults (UTG 15%, CO 27%, BTN 42%; BB defends 45% against a button
-open).  Against scripted opponents over a few hundred hands the bot wins at
-roughly +980bb/100 against calling stations, +317 against maniacs and +226 at a
-mixed table -- big numbers, because those opponents are far worse than anyone
-you will actually play.
+The pieces are checked separately, because a poker bot that is wrong somewhere
+in the middle still produces confident-looking output:
+
+- the **evaluator** is verified against brute-force best-of-21 on random seven
+  card hands;
+- **equity** is checked against textbook matchups -- AA vs KK 82%, 77 vs AKo
+  55%, AKs against a random hand 67%, and exact enumeration on the river;
+- the **betting engine** is tested on min-raises, the big blind's option,
+  undersized all-ins that do not reopen the action, and side pots;
+- **chart frequencies** land near standard solver defaults: UTG opens 15%, CO
+  27%, BTN 42%, and the big blind defends 45% against a button open;
+- the **response model** is pinned by a test asserting the thing that has to be
+  true -- as the bet size goes up, more of the opponent's range folds and
+  what is left calling gets stronger.
+
+End to end, `tools/selfplay.py` deals real cards and plays full hands against
+scripted opponents.  Over 500 hands each (95% intervals; the variance is large
+because one cooler moves the number a long way):
+
+| opponents | win rate |
+| --- | --- |
+| calling stations | +577 +/- 530 bb/100 |
+| mixed table | +485 +/- 471 bb/100 |
+| random | +257 +/- 306 bb/100 |
+| maniacs | +123 +/- 242 bb/100 |
+| nits | +25 +/- 52 bb/100 *(1500 hands)* |
+
+The first four numbers are enormous because those opponents are far worse than
+anyone you will actually play.  The last one is the honest one: against a table
+of five players who fold everything, there is almost nothing to win, and
+breaking even there is the expected result rather than a disappointment.

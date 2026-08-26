@@ -114,3 +114,47 @@ def test_opponent_stats_accumulate():
     assert model.preflop_raises == 1
     assert model.voluntarily_in == 1
     assert book.get("P3").preflop_raises == 0
+
+
+def test_stats_are_counted_once_per_hand():
+    """A player who calls twice in one hand is voluntarily in once."""
+    state = GameState([100] * 6, 0.5, 1.0, hero_seat=0)
+    state.apply(Action(ActionKind.RAISE, 3))      # UTG opens
+    state.apply(Action(ActionKind.CALL))          # HJ calls
+    state.apply(Action(ActionKind.RAISE, 12))     # CO three-bets
+    state.apply(Action(ActionKind.FOLD))          # BTN
+    state.apply(Action(ActionKind.FOLD))          # SB (hero)
+    state.apply(Action(ActionKind.FOLD))          # BB
+    state.apply(Action(ActionKind.CALL))          # UTG calls the three-bet
+    state.apply(Action(ActionKind.CALL))          # HJ calls too
+
+    book = OpponentBook()
+    book.observe_hand(state)
+    for name in ("P1", "P2", "P3", "P4", "P5"):
+        model = book.get(name)
+        assert model.hands == 1
+        assert 0 <= model.voluntarily_in <= 1
+        assert 0 <= model.preflop_raises <= 1
+        assert model.vpip is None or 0.0 <= model.vpip <= 1.0
+    assert book.get("P2").voluntarily_in == 1     # UTG raised then called: still one
+    assert book.get("P2").preflop_raises == 1
+    assert book.get("P4").three_bets == 1         # CO three-bet
+    assert book.get("P3").three_bet_chances == 1  # HJ faced the three-bet
+
+
+def test_stats_stay_in_range_over_many_hands():
+    book = OpponentBook()
+    for _ in range(20):
+        state = GameState([100] * 6, 0.5, 1.0, hero_seat=0)
+        state.apply(Action(ActionKind.RAISE, 3))
+        state.apply(Action(ActionKind.CALL))
+        state.apply(Action(ActionKind.RAISE, 12))
+        for _ in range(3):
+            state.apply(Action(ActionKind.FOLD))
+        state.apply(Action(ActionKind.CALL))
+        state.apply(Action(ActionKind.CALL))
+        book.observe_hand(state)
+    for name in book.models:
+        model = book.get(name)
+        assert 0.0 <= (model.vpip or 0.0) <= 1.0
+        assert 0.0 <= (model.pfr or 0.0) <= 1.0

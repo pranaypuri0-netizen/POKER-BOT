@@ -133,37 +133,55 @@ class OpponentBook:
         return self.models[name]
 
     def observe_hand(self, state: GameState) -> None:
-        """Fold one finished hand's actions into the stats."""
-        seen_preflop_raise = False
+        """Fold one finished hand's actions into the stats.
+
+        Counted per hand, not per action: a player who calls a raise and then
+        calls a three-bet was voluntarily in the pot once, not twice.
+        """
+        entered: set[int] = set()
+        raised: set[int] = set()
+        faced_raise: set[int] = set()
+        three_bet: set[int] = set()
+        seen_raise = False
+
         for player in state.players:
-            if player.is_hero:
-                continue
-            model = self.get(player.name)
-            model.hands += 1
+            if not player.is_hero:
+                self.get(player.name).hands += 1
+
         for entry in state.log:
             player = state.players[entry.seat]
-            if player.is_hero:
-                continue
-            model = self.get(player.name)
             kind = entry.action.kind
             if entry.street == PREFLOP:
+                if seen_raise and kind in (ActionKind.FOLD, ActionKind.CALL, ActionKind.RAISE):
+                    faced_raise.add(entry.seat)
+                    if kind == ActionKind.RAISE:
+                        three_bet.add(entry.seat)
                 if kind in (ActionKind.CALL, ActionKind.BET, ActionKind.RAISE):
-                    model.voluntarily_in += 1
+                    entered.add(entry.seat)
                 if kind == ActionKind.RAISE:
-                    model.preflop_raises += 1
-                    if seen_preflop_raise:
-                        model.three_bets += 1
-                        model.three_bet_chances += 1
-                    seen_preflop_raise = True
-                elif seen_preflop_raise and kind in (ActionKind.FOLD, ActionKind.CALL):
-                    model.three_bet_chances += 1
-            else:
+                    raised.add(entry.seat)
+                    seen_raise = True
+            elif not player.is_hero:
+                model = self.get(player.name)
                 if kind.is_aggressive:
                     model.postflop_bets += 1
                 elif kind == ActionKind.CALL:
                     model.postflop_calls += 1
                 elif kind == ActionKind.FOLD:
                     model.postflop_folds += 1
+
+        for seat in entered:
+            if not state.players[seat].is_hero:
+                self.get(state.players[seat].name).voluntarily_in += 1
+        for seat in raised:
+            if not state.players[seat].is_hero:
+                self.get(state.players[seat].name).preflop_raises += 1
+        for seat in faced_raise:
+            if not state.players[seat].is_hero:
+                self.get(state.players[seat].name).three_bet_chances += 1
+        for seat in three_bet:
+            if not state.players[seat].is_hero:
+                self.get(state.players[seat].name).three_bets += 1
 
 
 # --------------------------------------------------------------- range assignment

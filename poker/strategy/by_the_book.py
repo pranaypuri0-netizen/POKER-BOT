@@ -49,6 +49,14 @@ class ByTheBookStrategy(Strategy):
         hero = state.hero
         if len(hero.hole) != 2:
             raise ValueError("hero needs two hole cards before the bot can act")
+        if state.hand_over:
+            raise ValueError("the hand is over; there is nothing to decide")
+        if state.to_act is not None and state.to_act != hero.seat:
+            # Advice given out of turn is advice about the wrong pot: the amount
+            # owed and the actions still to come in front of hero are both wrong.
+            waiting = state.players[state.to_act]
+            raise ValueError(
+                f"it is {waiting.name}'s turn ({waiting.position}), not hero's")
         if state.street == PREFLOP:
             return self._preflop(state)
         return self._postflop(state)

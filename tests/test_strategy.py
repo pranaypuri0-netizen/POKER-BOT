@@ -130,8 +130,9 @@ def test_value_bets_a_monster_rather_than_checking_it():
 
 
 def test_does_not_overbet_the_stack_with_a_marginal_hand():
+    # Top pair with a weak kicker, first to act on the flop: whatever the bot
+    # does, blowing the stack in is not it.
     state = single_raised_pot("Kd8c", "Kh7c2s")
-    state.apply(Action(ActionKind.CHECK))
     decision = bot().decide(state)
     if decision.action.kind == ActionKind.BET:
         assert decision.action.amount < state.pot * 1.5
@@ -255,3 +256,17 @@ def test_rejected_bluffs_are_reported_with_a_reason():
     rejected = [c for c in decision.candidates if not c.viable]
     for candidate in rejected:
         assert candidate.note
+
+
+def test_refuses_to_advise_out_of_turn():
+    state = table("AhKh", hero_seat=1)
+    assert state.to_act == 2                       # UTG, not hero
+    with pytest.raises(ValueError, match="turn"):
+        bot().decide(state)
+
+
+def test_refuses_without_hole_cards():
+    state = fold_to(table("AhKh", hero_seat=2), 2)
+    state.hero.hole = []
+    with pytest.raises(ValueError, match="hole cards"):
+        bot().decide(state)
