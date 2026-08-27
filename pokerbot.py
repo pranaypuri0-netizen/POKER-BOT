@@ -21,6 +21,8 @@ Or import it:
 from __future__ import annotations
 
 import argparse
+import copy
+import json
 import random
 import re
 import sys
@@ -28,7 +30,8 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import combinations, product
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 
 # --------------------------------------------------------------------------
@@ -4254,6 +4257,300 @@ class ByTheBookStrategy(Strategy):
 
 
 # --------------------------------------------------------------------------
+# Table configuration   (poker/config.py)
+# --------------------------------------------------------------------------
+
+# The table you are actually sitting at.
+#
+# Everything the bot needs to know about the game -- who is playing, what they
+# have in front of them, the blinds, and where you are sitting -- lives in one
+# :class:`TableConfig` object.  Nothing is hard-coded in the interface, so any of
+# it can be set on the command line, answered in the setup questions, edited
+# mid-session, or saved to a file and loaded again next time.
+#
+# The rules that keep a table legal live in :meth:`TableConfig.validate`, so a
+# bad table is caught once, in one place, with a message that says how to fix it.
+
+MIN_PLAYERS = 2
+MAX_PLAYERS = 10
+
+
+class ConfigError(ValueError):
+    """Raised when a table would not be a legal game."""
+
+
+@dataclass
+class Seat:
+    """One player at the table."""
+
+    name: str
+    stack: float
+    #: Dealt out of the next hand without leaving the table.
+    sitting_out: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"name": self.name, "stack": self.stack, "sitting_out": self.sitting_out}
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Seat":
+        return cls(name=str(data["name"]), stack=float(data["stack"]),
+                   sitting_out=bool(data.get("sitting_out", False)))
+
+
+@dataclass
+class TableConfig:
+    """Every setting for a session, in one editable place."""
+
+    seats: List[Seat] = field(default_factory=list)
+    #: Index into ``seats`` of the player the bot is advising -- you.
+    hero_index: int = 0
+    small_blind: float = 0.5
+    big_blind: float = 1.0
+    ante: float = 0.0
+    style: str = "by-the-book"
+    #: Monte-Carlo trials per decision: higher is steadier and slower.
+    trials: int = 4000
+    seed: Optional[int] = None
+    #: "rotate" moves the button every hand; any position label ("BTN", "CO",
+    #: "SB", ...) keeps you there; "ask" asks before each hand.
+    position_mode: str = "rotate"
+    #: Which of the playing seats posts the small blind next hand.
+    sb_pointer: int = 0
+
+    # ------------------------------------------------------------- factories
+    @classmethod
+    def default(cls, players: int = 6, stack: float = 100.0, hero_name: str = "HERO") -> "TableConfig":
+        seats = [Seat(hero_name, stack)] + [Seat(f"P{i}", stack) for i in range(1, players)]
+        return cls(seats=seats)
+
+    # ------------------------------------------------------------ properties
+    @property
+    def hero(self) -> Seat:
+        return self.seats[self.hero_index]
+
+    @property
+    def player_count(self) -> int:
+        return len(self.seats)
+
+    def playing_indices(self) -> List[int]:
+        """Seats dealt into the next hand: chips in front of them, not sat out."""
+        return [i for i, seat in enumerate(self.seats)
+                if seat.stack > 0 and not seat.sitting_out]
+
+    def seat_named(self, name: str) -> Optional[int]:
+        """Index of a seat by name, case insensitive."""
+        target = name.strip().lower()
+        for index, seat in enumerate(self.seats):
+            if seat.name.lower() == target:
+                return index
+        return None
+
+    def positions(self) -> List[str]:
+        """Position labels for the players who are in the next hand."""
+        return position_names(len(self.playing_indices()))
+
+    # ------------------------------------------------------------ validation
+    def validate(self) -> None:
+        """Raise :class:`ConfigError` if this table could not be played."""
+        self.validate_structure()
+        self.validate_playable()
+
+    def validate_structure(self) -> None:
+        """Check the settings that no amount of buying chips could fix.
+
+        Split out from the chip checks because the two need different
+        treatment: a duplicate name is a mistake to correct before starting,
+        while being out of chips is just poker, and is handled at the table.
+        """
+        count = len(self.seats)
+        if not MIN_PLAYERS <= count <= MAX_PLAYERS:
+            raise ConfigError(
+                f"a table needs {MIN_PLAYERS} to {MAX_PLAYERS} players, this one has {count}")
+        if not 0 <= self.hero_index < count:
+            raise ConfigError(f"hero seat {self.hero_index} is not one of the {count} seats")
+        names = [seat.name.strip().lower() for seat in self.seats]
+        if "" in names:
+            raise ConfigError("every player needs a name")
+        duplicates = {name for name in names if names.count(name) > 1}
+        if duplicates:
+            raise ConfigError("two players share a name: " + ", ".join(sorted(duplicates))
+                              + " -- the reads are kept per name, so they must be distinct")
+        for seat in self.seats:
+            if seat.stack < 0:
+                raise ConfigError(f"{seat.name} has a negative stack ({seat.stack})")
+        if self.big_blind <= 0:
+            raise ConfigError("the big blind must be greater than zero")
+        if self.small_blind < 0:
+            raise ConfigError("the small blind cannot be negative")
+        if self.small_blind > self.big_blind:
+            raise ConfigError(
+                f"the small blind ({self.small_blind:g}) is bigger than the big blind "
+                f"({self.big_blind:g})")
+        if self.ante < 0:
+            raise ConfigError("the ante cannot be negative")
+        if self.trials < 50:
+            raise ConfigError("trials below 50 would make the equity numbers meaningless")
+        if self.position_mode not in ("rotate", "ask"):
+            labels = position_names(max(len(self.playing_indices()), MIN_PLAYERS))
+            if self.position_mode not in labels:
+                raise ConfigError(
+                    f"{self.position_mode!r} is not a position at a {len(labels)}-handed table; "
+                    f"use one of {', '.join(labels)}, or 'rotate' / 'ask'")
+
+    def validate_playable(self) -> None:
+        """Check the things that a rebuy or a seat change can fix."""
+        playing = self.playing_indices()
+        if len(playing) < MIN_PLAYERS:
+            broke = [s.name for s in self.seats if s.stack <= 0]
+            detail = f" ({', '.join(broke)} out of chips)" if broke else ""
+            raise ConfigError(f"only {len(playing)} player(s) can be dealt in{detail}")
+        if self.hero_index not in playing:
+            reason = "sitting out" if self.hero.sitting_out else "out of chips"
+            raise ConfigError(f"{self.hero.name} cannot be dealt in -- {reason}")
+
+    def problems(self) -> Optional[str]:
+        """The validation message, or ``None`` when the table is playable."""
+        try:
+            self.validate()
+        except ConfigError as exc:
+            return str(exc)
+        return None
+
+    def structural_problems(self) -> Optional[str]:
+        """As :meth:`problems`, but ignoring anything a rebuy would fix."""
+        try:
+            self.validate_structure()
+        except ConfigError as exc:
+            return str(exc)
+        return None
+
+    # ----------------------------------------------------------- seat order
+    def hand_seat_order(self, hero_position: Optional[str] = None) -> List[int]:
+        """Seats for the next hand, in order from the small blind.
+
+        The returned list maps a game seat number to an index into ``seats``.
+        ``hero_position`` overrides the configured position mode for this hand.
+        """
+        playing = self.playing_indices()
+        count = len(playing)
+        if count < MIN_PLAYERS:
+            raise ConfigError(f"only {count} player(s) can be dealt in")
+
+        wanted = hero_position or (self.position_mode
+                                   if self.position_mode not in ("rotate", "ask") else None)
+        # Hero may be broke or sitting out -- the table still has a seating
+        # order, it just cannot be anchored on a player who is not in the hand.
+        hero_slot = playing.index(self.hero_index) if self.hero_index in playing else None
+        if wanted and hero_slot is not None:
+            labels = position_names(count)
+            if wanted not in labels:
+                raise ConfigError(
+                    f"{wanted!r} is not a position at a {count}-handed table; "
+                    f"use one of {', '.join(labels)}")
+            # Put hero on the seat that carries the position they asked for.
+            pointer = (hero_slot - labels.index(wanted)) % count
+        else:
+            pointer = self.sb_pointer % count
+        return [playing[(pointer + i) % count] for i in range(count)]
+
+    def advance_button(self) -> None:
+        """Move the blinds one seat on, the way a dealer would."""
+        playing = self.playing_indices()
+        if playing:
+            self.sb_pointer = (self.sb_pointer + 1) % len(playing)
+
+    def hero_position(self, order: List[int]) -> str:
+        """Hero's position in a seating order, or "" when not in the hand."""
+        if self.hero_index not in order:
+            return ""
+        return position_names(len(order))[order.index(self.hero_index)]
+
+    # ------------------------------------------------------------ persistence
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "seats": [seat.to_dict() for seat in self.seats],
+            "hero_index": self.hero_index,
+            "small_blind": self.small_blind,
+            "big_blind": self.big_blind,
+            "ante": self.ante,
+            "style": self.style,
+            "trials": self.trials,
+            "seed": self.seed,
+            "position_mode": self.position_mode,
+            "sb_pointer": self.sb_pointer,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "TableConfig":
+        config = cls(
+            seats=[Seat.from_dict(item) for item in data.get("seats", [])],
+            hero_index=int(data.get("hero_index", 0)),
+            small_blind=float(data.get("small_blind", 0.5)),
+            big_blind=float(data.get("big_blind", 1.0)),
+            ante=float(data.get("ante", 0.0)),
+            style=str(data.get("style", "by-the-book")),
+            trials=int(data.get("trials", 4000)),
+            seed=data.get("seed"),
+            position_mode=str(data.get("position_mode", "rotate")),
+            sb_pointer=int(data.get("sb_pointer", 0)),
+        )
+        if config.seed is not None:
+            config.seed = int(config.seed)
+        return config
+
+    def save(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.write_text(json.dumps(self.to_dict(), indent=2) + "\n")
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> "TableConfig":
+        source = Path(path)
+        try:
+            data = json.loads(source.read_text())
+        except FileNotFoundError:
+            raise ConfigError(f"no settings file at {source}")
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"{source} is not valid JSON: {exc}")
+        if not isinstance(data, dict):
+            raise ConfigError(f"{source} should hold a settings object, not a {type(data).__name__}")
+        try:
+            return cls.from_dict(data)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(f"{source} is missing or has a bad setting: {exc}")
+
+    # ------------------------------------------------------------------ view
+    def describe(self) -> str:
+        """The whole table as a readable block -- what ``settings`` shows you."""
+        playing = self.playing_indices()
+        order = self.hand_seat_order() if len(playing) >= MIN_PLAYERS else []
+        del playing
+        labels = position_names(len(order)) if order else []
+        position_of = {seat_index: labels[i] for i, seat_index in enumerate(order)}
+
+        lines = [
+            f"  blinds     {self.small_blind:g}/{self.big_blind:g}"
+            + (f" with a {self.ante:g} ante" if self.ante else ""),
+            f"  style      {self.style}",
+            f"  position   {self.position_mode}"
+            + ("  (button moves every hand)" if self.position_mode == "rotate" else ""),
+            f"  thinking   {self.trials:,} trials per decision"
+            + (f", seed {self.seed}" if self.seed is not None else ""),
+            "",
+            f"  {'seat':<4} {'player':<14} {'stack':>10}  {'bb':>7}  position",
+        ]
+        for index, seat in enumerate(self.seats):
+            marker = "*" if index == self.hero_index else " "
+            where = position_of.get(index, "sitting out" if seat.sitting_out else "no chips")
+            big_blinds = seat.stack / self.big_blind if self.big_blind else 0.0
+            lines.append(f"  {marker}{index:<3} {seat.name:<14} {seat.stack:>10.2f}  "
+                         f"{big_blinds:>6.1f}  {where}")
+        lines.append("")
+        lines.append("  * = you")
+        return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
 # Text interface   (poker/cli.py)
 # --------------------------------------------------------------------------
 
@@ -4263,35 +4560,69 @@ class ByTheBookStrategy(Strategy):
 # turn it is and what the legal actions are -- so all you have to type is what
 # you see: your cards, the board, and what each opponent did.  When it is hero's
 # turn the bot recommends a play and explains it; press enter to take it, or type
-# something else to overrule it (useful when you want to see how it reacts).
+# something else to overrule it.
 #
-# Run it with::
+# Nothing about the table is fixed.  Set it up when you start, change it with
+# ``settings`` at any prompt, and ``save`` it so the next session starts where
+# this one left off::
 #
-#     python3 -m poker
-#     python3 -m poker --players 6 --stack 100 --seed 7
+#     python3 -m poker                                  answer the setup questions
+#     python3 -m poker --no-setup                       skip them, use the defaults
+#     python3 -m poker --players 9 --stack 200 --bb 2
+#     python3 -m poker --stacks 120,80,55 --names me,Ana,Bo --position BTN
+#     python3 -m poker --config mytable.json
 
-STREET_ORDER = [FLOP, TURN, RIVER]
+#: Board length -> the street that gets dealt next.
+NEXT_STREET = {0: FLOP, 3: TURN, 4: RIVER}
 #: Stands in for "this unseen hand won" when nobody's cards were entered.
 WINNING_SCORE = 1 << 30
 
 HELP = """
-commands while a hand is running
-  <enter>            take the bot's recommendation (when it is hero's turn)
+at any prompt
+  help               this list
+  table              stacks, positions and the pot right now
+  settings           change players, stacks, blinds, position, style ...
+  undo               take back the last action entered this hand
+  why                the reasoning behind the last recommendation
+  ranges             what the bot thinks each opponent is holding
+  reads              opponent statistics gathered so far
+  save [file]        write the table settings to a file
+  quit               leave
+
+when it is someone's turn
   f | fold           fold
   x | check          check
   c | call           call
   b 5 | bet 5        bet 5
-  r 12 | raise 12    raise to 12 (total, the way a poker room says it)
+  r 12 | raise 12    raise TO 12 (the total, the way a poker room says it)
   allin              put the rest of the stack in
-  why                show the reasoning behind the last recommendation again
-  ranges             what the bot thinks each opponent is holding
-  reads              opponent statistics gathered so far
-  table              stacks, positions and the pot
-  quit               leave (stacks are not saved)
+  <enter>            on your turn only: take the bot's recommendation
+
+cards are rank then suit, no spaces: As Kh Td 7c.  T is the ten.
+"""
+
+SETTINGS_HELP = """
+  show                    the table as it stands
+  stack <player> <n>      set someone's chips        e.g. stack Ana 82.50
+  stacks <n>              set everyone to the same amount
+  bb <n> | sb <n>         blinds          ante <n>   ante per player
+  name <player> <new>     rename someone
+  me <player>             which seat is you
+  add <name> [stack]      seat another player
+  remove <player>         take a player off the table
+  sitout <player>         deal them out;  sitin <player> deals them back
+  position <mode>         rotate | ask | a label such as BTN, CO, SB
+  style <name>            play style
+  trials <n>              Monte-Carlo trials per decision
+  seed <n> | seed off     make the mixed strategies repeatable
+  save [file] | load <file>
+  done                    back to the game
 """
 
 
+# --------------------------------------------------------------------- input
 def prompt(text: str, default: str = "") -> str:
+    """Read a line, treating end-of-input as a clean exit."""
     try:
         answer = input(text).strip()
     except EOFError:
@@ -4299,7 +4630,47 @@ def prompt(text: str, default: str = "") -> str:
     return answer or default
 
 
-def ask_cards(text: str, count: int, allow_blank: bool = False) -> List[int]:
+def ask_yes_no(text: str, default: bool = True) -> bool:
+    suffix = " [Y/n] " if default else " [y/N] "
+    while True:
+        answer = prompt(text + suffix).lower()
+        if not answer:
+            return default
+        if answer.startswith("y"):
+            return True
+        if answer.startswith("n"):
+            return False
+        print("  ! please answer y or n")
+
+
+def ask_number(text: str, default: float, minimum: float = 0.0,
+               maximum: Optional[float] = None, whole: bool = False) -> float:
+    """Read a number, re-asking until it is one and it is in range."""
+    shown = f"{int(default)}" if whole else f"{default:g}"
+    while True:
+        raw = prompt(f"{text} [{shown}]: ")
+        if not raw:
+            return float(int(default)) if whole else float(default)
+        try:
+            value = float(raw)
+        except ValueError:
+            print(f"  ! {raw!r} is not a number")
+            continue
+        if whole and value != int(value):
+            print("  ! that needs to be a whole number")
+            continue
+        if value < minimum:
+            print(f"  ! that cannot be less than {minimum:g}")
+            continue
+        if maximum is not None and value > maximum:
+            print(f"  ! that cannot be more than {maximum:g}")
+            continue
+        return float(int(value)) if whole else value
+
+
+def ask_cards(text: str, count: int, forbidden: Set[int] = frozenset(),
+              allow_blank: bool = False) -> List[int]:
+    """Read exactly ``count`` cards that are not already in play."""
     while True:
         raw = prompt(text)
         if not raw and allow_blank:
@@ -4312,11 +4683,17 @@ def ask_cards(text: str, count: int, allow_blank: bool = False) -> List[int]:
         if len(cards) != count:
             print(f"  ! expected {count} card(s), got {len(cards)}")
             continue
+        clash = [card for card in cards if card in forbidden]
+        if clash:
+            # Catching this here is the difference between a wrong recommendation
+            # and an obvious typo.
+            print(f"  ! {cards_str(clash)} already in play this hand -- check the cards")
+            continue
         return cards
 
 
 def parse_action(raw: str, state: GameState, seat: int) -> Optional[Action]:
-    """Turn typed shorthand into a legal action, or ``None`` if it is not one."""
+    """Turn typed shorthand into an action, or ``None`` if it is not one."""
     parts = raw.replace(",", " ").split()
     if not parts:
         return None
@@ -4326,7 +4703,7 @@ def parse_action(raw: str, state: GameState, seat: int) -> Optional[Action]:
         try:
             amount = float(parts[1])
         except ValueError:
-            print("  ! that amount is not a number")
+            print(f"  ! {parts[1]!r} is not an amount")
             return None
     player = state.players[seat]
     if verb in ("f", "fold"):
@@ -4348,158 +4725,463 @@ def parse_action(raw: str, state: GameState, seat: int) -> Optional[Action]:
     return None
 
 
-class Session:
-    """One sit-down: the table, the reads, and a hand loop."""
+# --------------------------------------------------------------------- setup
+def run_setup(config: TableConfig) -> TableConfig:
+    """Ask for the table.  Every question offers the current value."""
+    print("\nsetting up the table -- press enter to keep the value in brackets\n")
+    draft = copy.deepcopy(config)
 
-    def __init__(self, args: argparse.Namespace):
-        self.rng = random.Random(args.seed)
+    count = int(ask_number("how many players (including you)", draft.player_count,
+                           MIN_PLAYERS, MAX_PLAYERS, whole=True))
+    common = draft.hero.stack if draft.seats else 100.0
+    while len(draft.seats) < count:
+        draft.seats.append(Seat(f"P{len(draft.seats)}", common))
+    del draft.seats[count:]
+    if draft.hero_index >= count:
+        draft.hero_index = 0
+
+    hero_name = prompt(f"your name [{draft.hero.name}]: ", draft.hero.name)
+    draft.hero.name = hero_name
+
+    if ask_yes_no("does everyone have the same stack?", True):
+        amount = ask_number("stack size", common, minimum=0.0)
+        for seat in draft.seats:
+            seat.stack = amount
+    else:
+        for index, seat in enumerate(draft.seats):
+            who = "your" if index == draft.hero_index else f"{seat.name}'s"
+            if index != draft.hero_index:
+                seat.name = prompt(f"  name of seat {index} [{seat.name}]: ", seat.name)
+                who = f"{seat.name}'s"
+            seat.stack = ask_number(f"  {who} stack", seat.stack, minimum=0.0)
+
+    draft.small_blind = ask_number("small blind", draft.small_blind, minimum=0.0)
+    draft.big_blind = ask_number("big blind", draft.big_blind, minimum=0.01)
+    draft.ante = ask_number("ante per player (0 for none)", draft.ante, minimum=0.0)
+
+    labels = ", ".join(position_names(count))
+    print(f"  positions at a {count}-handed table: {labels}")
+    print("  'rotate' moves the button every hand; 'ask' asks each hand;")
+    print("  or name a position to stay there.")
+    mode = prompt(f"your position [{draft.position_mode}]: ", draft.position_mode)
+    draft.position_mode = mode if mode in ("rotate", "ask") else mode.upper()
+
+    if ask_yes_no("change the bot's style or thinking time?", False):
+        print(f"  styles: {', '.join(sorted(STYLES))}")
+        draft.style = prompt(f"  style [{draft.style}]: ", draft.style)
+        draft.trials = int(ask_number("  trials per decision", draft.trials, 50, 60000, whole=True))
+
+    problem = draft.problems()
+    if problem:
+        print(f"\n  ! {problem}")
+        print("  let us go through that again.\n")
+        return run_setup(config)
+    print()
+    return draft
+
+
+class SettingsEditor:
+    """The ``settings`` prompt: change anything, with the rules still enforced."""
+
+    def __init__(self, session: "Session"):
+        self.session = session
+
+    def run(self, mid_hand: bool) -> None:
+        print("\ntable settings -- 'help' for the list, 'done' to go back")
+        if mid_hand:
+            print("(a hand is in progress, so changes take effect once it finishes)")
+        print(self.session.config.describe())
+        while True:
+            raw = prompt("settings> ")
+            if not raw:
+                continue
+            word = raw.split()[0].lower()
+            if word in ("done", "back", "ok", "q", "quit", "exit"):
+                return
+            if word in ("help", "?", "h"):
+                print(SETTINGS_HELP)
+                continue
+            if word == "show":
+                print(self.session.config.describe())
+                continue
+            before = {seat.name: seat.stack for seat in self.session.config.seats}
+            draft = copy.deepcopy(self.session.config)
+            try:
+                message = self.apply(draft, raw)
+            except ConfigError as exc:
+                print(f"  ! {exc}")
+                continue
+            if message is None:
+                print(f"  ! {word!r} is not a setting -- type 'help'")
+                continue
+            problem = draft.problems()
+            if problem:
+                print(f"  ! that would not be a legal table: {problem}")
+                continue
+            if mid_hand:
+                # The hand in progress writes its own result into the stacks
+                # when it settles, so a correction made now has to be held back
+                # and re-applied afterwards or it would silently vanish.
+                for seat in draft.seats:
+                    if before.get(seat.name) != seat.stack:
+                        self.session.pending_stacks[seat.name] = seat.stack
+            self.session.adopt(draft)
+            print(f"  {message}")
+
+    def apply(self, draft: TableConfig, raw: str) -> Optional[str]:
+        """Apply one command to ``draft``; return what changed, or ``None``."""
+        parts = raw.split()
+        word = parts[0].lower()
+        args = parts[1:]
+
+        def need(n: int, usage: str) -> List[str]:
+            if len(args) < n:
+                raise ConfigError(f"usage: {usage}")
+            return args
+
+        def find(name: str) -> int:
+            index = draft.seat_named(name)
+            if index is None:
+                known = ", ".join(seat.name for seat in draft.seats)
+                raise ConfigError(f"no player called {name!r}; the table is: {known}")
+            return index
+
+        def number(text: str, minimum: float = 0.0) -> float:
+            try:
+                value = float(text)
+            except ValueError:
+                raise ConfigError(f"{text!r} is not a number")
+            if value < minimum:
+                raise ConfigError(f"that cannot be less than {minimum:g}")
+            return value
+
+        if word == "stack":
+            need(2, "stack <player> <amount>")
+            index = find(args[0])
+            draft.seats[index].stack = number(args[1])
+            return f"{draft.seats[index].name} now has {chips(draft.seats[index].stack)}"
+        if word == "stacks":
+            need(1, "stacks <amount>")
+            amount = number(args[0])
+            for seat in draft.seats:
+                seat.stack = amount
+            return f"everyone set to {chips(amount)}"
+        if word in ("bb", "bigblind"):
+            need(1, "bb <amount>")
+            draft.big_blind = number(args[0], 0.01)
+            return f"big blind {chips(draft.big_blind)}"
+        if word in ("sb", "smallblind"):
+            need(1, "sb <amount>")
+            draft.small_blind = number(args[0])
+            return f"small blind {chips(draft.small_blind)}"
+        if word == "ante":
+            need(1, "ante <amount>")
+            draft.ante = number(args[0])
+            return f"ante {chips(draft.ante)}"
+        if word == "name":
+            need(2, "name <player> <new name>")
+            index = find(args[0])
+            old = draft.seats[index].name
+            draft.seats[index].name = " ".join(args[1:])
+            return f"{old} is now {draft.seats[index].name}"
+        if word in ("me", "hero"):
+            need(1, "me <player>")
+            draft.hero_index = find(args[0])
+            return f"you are {draft.hero.name}"
+        if word == "add":
+            need(1, "add <name> [stack]")
+            stack = number(args[1]) if len(args) > 1 else draft.hero.stack
+            draft.seats.append(Seat(args[0], stack))
+            return f"seated {draft.seats[-1].name} with {chips(stack)}"
+        if word == "remove":
+            need(1, "remove <player>")
+            index = find(args[0])
+            if index == draft.hero_index:
+                raise ConfigError("you cannot remove yourself; use 'me' to move seats first")
+            gone = draft.seats.pop(index)
+            if index < draft.hero_index:
+                draft.hero_index -= 1
+            return f"{gone.name} has left the table"
+        if word in ("sitout", "sit-out"):
+            need(1, "sitout <player>")
+            draft.seats[find(args[0])].sitting_out = True
+            return f"{args[0]} is sitting out"
+        if word in ("sitin", "sit-in"):
+            need(1, "sitin <player>")
+            draft.seats[find(args[0])].sitting_out = False
+            return f"{args[0]} is back in"
+        if word in ("position", "pos"):
+            need(1, "position rotate | ask | BTN | CO | ...")
+            mode = args[0] if args[0] in ("rotate", "ask") else args[0].upper()
+            draft.position_mode = mode
+            return f"position: {mode}"
+        if word == "style":
+            need(1, "style <name>")
+            if args[0] not in STYLES:
+                raise ConfigError(f"unknown style {args[0]!r}; available: {', '.join(sorted(STYLES))}")
+            draft.style = args[0]
+            return f"style: {args[0]}"
+        if word == "trials":
+            need(1, "trials <number>")
+            draft.trials = int(number(args[0], 50))
+            return f"{draft.trials:,} trials per decision"
+        if word == "seed":
+            need(1, "seed <number> | seed off")
+            if args[0].lower() in ("off", "none", "random"):
+                draft.seed = None
+                return "seed cleared"
+            draft.seed = int(number(args[0]))
+            return f"seed {draft.seed}"
+        if word == "save":
+            path = args[0] if args else self.session.config_path
+            written = draft.save(path)
+            self.session.config_path = str(written)
+            return f"saved to {written}"
+        if word == "load":
+            need(1, "load <file>")
+            loaded = TableConfig.load(args[0])
+            loaded.validate()
+            draft.__dict__.update(loaded.__dict__)
+            self.session.config_path = args[0]
+            return f"loaded {args[0]}"
+        return None
+
+
+# ------------------------------------------------------------------- session
+class Session:
+    """One sit-down: the table, the reads, and the hand loop."""
+
+    def __init__(self, config: TableConfig, config_path: str = "poker-table.json"):
+        self.config = config
+        self.config_path = config_path
         self.book = OpponentBook()
-        self.style = get_style(args.style)
-        self.bot = ByTheBookStrategy(self.style, self.book, self.rng, trials=args.trials)
-        self.big_blind = args.bb
-        self.small_blind = args.sb if args.sb else args.bb / 2
-        self.ante = args.ante
-        count = args.players
-        self.names = ["HERO"] + [f"P{i}" for i in range(1, count)]
-        self.stacks = [float(args.stack)] * count
-        self.hero_index = 0          # index into self.names, not the seat
         self.hand_number = 0
         self.last_decision: Optional[Decision] = None
+        self.state: Optional[GameState] = None
+        self.undo_stack: List[GameState] = []
+        self.seen_cards: Set[int] = set()
+        #: Stack corrections typed mid-hand, applied once the hand settles.
+        self.pending_stacks: Dict[str, float] = {}
+        self.rng = random.Random(config.seed)
+        self.bot = ByTheBookStrategy(get_style(config.style), self.book, self.rng,
+                                     trials=config.trials)
 
-    # ------------------------------------------------------------------ table
-    def seat_order(self) -> List[int]:
-        """Rotate players so a different one is in the small blind each hand."""
-        count = len(self.names)
-        offset = self.hand_number % count
-        return [(offset + i) % count for i in range(count)]
+    # ---------------------------------------------------------------- config
+    def adopt(self, config: TableConfig) -> None:
+        """Take a validated config, rebuilding the bot if its settings moved."""
+        rebuild = (config.style != self.config.style
+                   or config.trials != self.config.trials
+                   or config.seed != self.config.seed)
+        self.config = config
+        if rebuild:
+            self.rng = random.Random(config.seed)
+            self.bot = ByTheBookStrategy(get_style(config.style), self.book, self.rng,
+                                         trials=config.trials)
 
+    # ------------------------------------------------------------------ loop
     def play(self) -> None:
-        print(f"\nplaying {self.style}")
-        print(f"{len(self.names)} handed, {self.small_blind:g}/{self.big_blind:g} blinds, "
-              f"{self.stacks[0]:g} stacks.  type 'help' at any prompt.\n")
+        print(f"\nplaying {get_style(self.config.style)}")
+        print(self.config.describe())
+        print("type 'help' at any prompt.\n")
         while True:
-            if self.stacks[self.hero_index] <= 0:
-                print("hero is out of chips.")
-                topup = prompt(f"top up to {self.stacks[0] or 100:g}? [Y/n] ", "y")
-                if topup.lower().startswith("n"):
-                    return
-                self.stacks[self.hero_index] = 100.0
+            if not self.ensure_playable():
+                return
             self.hand_number += 1
             try:
                 self.play_hand()
             except SystemExit:
                 raise
             except KeyboardInterrupt:
-                print("\nhand abandoned")
-            again = prompt("\nanother hand? [Y/n] ", "y")
-            if again.lower().startswith(("n", "q")):
+                print("\nhand abandoned -- the stacks are unchanged")
+            if self.config.position_mode == "rotate":
+                self.config.advance_button()
+            if not ask_yes_no("\nanother hand?", True):
                 return
 
-    # ------------------------------------------------------------------- hand
-    def play_hand(self) -> None:
-        order = self.seat_order()
-        names = [self.names[i] for i in order]
-        stacks = [self.stacks[i] for i in order]
-        hero_seat = order.index(self.hero_index)
-        state = GameState(stacks, self.small_blind, self.big_blind, self.ante,
-                          names=names, hero_seat=hero_seat)
-        print(f"\n{'=' * 66}\nhand #{self.hand_number}  --  hero is in the "
-              f"{state.hero.position} with {state.hero.stack:g} behind")
-        state.hero.hole = ask_cards("your two cards (e.g. AhKd): ", 2)
-        print(f"  {cards_pretty(state.hero.hole)}")
+    def ensure_playable(self) -> bool:
+        """Deal with busted players before the next hand.  False means stop."""
+        while True:
+            problem = self.config.problems()
+            if problem is None:
+                return True
+            print(f"\n! {problem}")
+            hero = self.config.hero
+            if hero.stack <= 0 and not hero.sitting_out:
+                buy_in = max(self.config.big_blind * 100, self.config.big_blind)
+                amount = ask_number("how much are you buying in for (0 to stop)", buy_in,
+                                    minimum=0.0)
+                if amount <= 0:
+                    return False
+                hero.stack = amount
+                continue
+            broke = [s for s in self.config.seats
+                     if s.stack <= 0 and not s.sitting_out and s is not hero]
+            if broke and ask_yes_no(
+                    f"sit out {', '.join(s.name for s in broke)} (out of chips)?", True):
+                for seat in broke:
+                    seat.sitting_out = True
+                continue
+            print("open 'settings' to fix the table, or 'quit' to stop.")
+            raw = prompt("settings / quit: ", "settings")
+            if raw.lower().startswith("q"):
+                return False
+            SettingsEditor(self).run(mid_hand=False)
 
-        self.run_street(state)
-        for street in STREET_ORDER:
+    # ------------------------------------------------------------------ hand
+    def play_hand(self) -> None:
+        config = self.config
+        hero_position = None
+        if config.position_mode == "ask":
+            hero_position = self.ask_position()
+        order = config.hand_seat_order(hero_position)
+
+        state = GameState(
+            [config.seats[i].stack for i in order],
+            config.small_blind, config.big_blind, config.ante,
+            names=[config.seats[i].name for i in order],
+            hero_seat=order.index(config.hero_index),
+        )
+        self.state = state
+        self.undo_stack = []
+        self.seen_cards = set()
+
+        print(f"\n{'=' * 68}")
+        print(f"hand #{self.hand_number}  --  you are {state.hero.name} in the "
+              f"{state.hero.position} with {chips(state.hero.stack)} behind "
+              f"({state.hero.stack / config.big_blind:.0f}bb)")
+        hole = ask_cards("your two cards (e.g. AhKd): ", 2)
+        state.hero.hole = hole
+        self.seen_cards.update(hole)
+        print(f"  {cards_pretty(hole)}")
+
+        while True:
+            state = self.state
             if state.hand_over or len(state.contesting_players()) <= 1:
                 break
-            if len(state.active_players()) <= 1 and state.to_act is None:
-                # Everyone left is all-in: just run the board out.
-                pass
+            if state.to_act is not None:
+                self.take_turn(state.to_act)
+                continue
+            if len(state.board) >= 5:
+                break
+            street = NEXT_STREET[len(state.board)]
             need = STREET_BOARD_CARDS[street] - len(state.board)
-            cards = ask_cards(f"{STREET_NAMES[street]} card(s) ({need}): ", need)
+            cards = ask_cards(f"{STREET_NAMES[street]} card(s) ({need}): ", need,
+                              forbidden=self.seen_cards)
+            self.snapshot()
+            self.seen_cards.update(cards)
             state.start_street(street, cards)
             print(f"  board: {cards_pretty(state.board)}")
             if len(state.active_players()) <= 1:
-                print("  (all-in: no more betting)")
-                continue
-            self.run_street(state)
+                print("  (all-in -- no more betting, just deal it out)")
 
-        self.settle(state, order)
+        self.settle(order)
 
-    def run_street(self, state: GameState) -> None:
-        while state.to_act is not None and not state.hand_over:
-            seat = state.to_act
-            player = state.players[seat]
-            if player.is_hero:
-                self.hero_turn(state, seat)
-            else:
-                self.villain_turn(state, seat)
-
-    def hero_turn(self, state: GameState, seat: int) -> None:
-        decision = self.bot.decide(state)
-        self.last_decision = decision
-        print("\n" + "-" * 66)
-        print(decision.report())
-        print("-" * 66)
+    def ask_position(self) -> str:
+        labels = position_names(len(self.config.playing_indices()))
         while True:
-            raw = prompt(f"your move [{decision.label}]: ")
-            if not raw:
-                state.apply(decision.action, seat)
-                print(f"  hero: {decision.action}")
-                return
-            if self.handle_command(raw, state):
-                continue
-            action = parse_action(raw, state, seat)
-            if action is None:
-                print("  ! not an action -- try f / x / c / 'bet 5' / 'raise 12', or 'help'")
-                continue
-            if not state.is_legal(seat, action):
-                legal = ", ".join(str(o) for o in state.legal_actions(seat))
-                print(f"  ! illegal here.  legal: {legal}")
-                continue
-            state.apply(action, seat)
-            print(f"  hero: {action}")
-            return
+            raw = prompt(f"your position this hand ({'/'.join(labels)}): ").upper()
+            if raw in labels:
+                return raw
+            print(f"  ! pick one of: {', '.join(labels)}")
 
-    def villain_turn(self, state: GameState, seat: int) -> None:
+    def take_turn(self, seat: int) -> None:
+        state = self.state
         player = state.players[seat]
-        owed = state.to_call(seat)
-        hint = f"(owes {chips(owed)})" if owed > 0 else "(nothing to call)"
+        if player.is_hero:
+            decision = self.bot.decide(state)
+            self.last_decision = decision
+            print("\n" + "-" * 68)
+            print(decision.report())
+            print("-" * 68)
+            label = f"your move [{decision.label}]: "
+        else:
+            decision = None
+            owed = state.to_call(seat)
+            hint = f"owes {chips(owed)}" if owed > 0 else "nothing to call"
+            label = f"{player.name} [{player.position}] ({hint}): "
+
         while True:
-            raw = prompt(f"{player.name} [{player.position}] {hint}: ")
+            raw = prompt(label)
             if not raw:
-                continue          # a stray enter should not scold anyone
-            if self.handle_command(raw, state):
+                if decision is None:
+                    continue          # a stray enter should not scold anyone
+                self.snapshot()
+                state.apply(decision.action, seat)
+                print(f"  {player.name}: {decision.action}")
+                return
+            if self.handle_command(raw):
+                if self.state is not state:
+                    return            # undo swapped the state out from under us
                 continue
             action = parse_action(raw, state, seat)
             if action is None:
                 print("  ! f / x / c / 'bet 5' / 'raise 12' / allin, or 'help'")
                 continue
             if not state.is_legal(seat, action):
-                legal = ", ".join(str(o) for o in state.legal_actions(seat))
-                print(f"  ! illegal here.  legal: {legal}")
+                legal = ", ".join(str(option) for option in state.legal_actions(seat))
+                print(f"  ! not legal here.  legal: {legal}")
                 continue
+            self.snapshot()
             state.apply(action, seat)
+            if not player.is_hero:
+                return
+            print(f"  {player.name}: {action}")
             return
 
-    def handle_command(self, raw: str, state: GameState) -> bool:
-        """Handle a non-action command.  Returns True if it was one."""
-        word = raw.strip().lower()
+    # -------------------------------------------------------------- commands
+    def snapshot(self) -> None:
+        self.undo_stack.append(copy.deepcopy(self.state))
+
+    def undo(self) -> None:
+        if not self.undo_stack:
+            print("  (nothing to undo -- this is the start of the hand)")
+            return
+        self.state = self.undo_stack.pop()
+        self.seen_cards = set(self.state.hero.hole) | set(self.state.board)
+        print("  undone.")
+        print(self.state.summary())
+
+    def handle_command(self, raw: str) -> bool:
+        """Handle a non-action command.  True means it was one."""
+        parts = raw.split()
+        word = parts[0].lower()
+        state = self.state
         if word in ("help", "?", "h"):
             print(HELP)
             return True
         if word in ("quit", "exit", "q"):
             raise SystemExit("bye")
         if word == "table":
-            print(state.summary())
+            print(state.summary() if state else self.config.describe())
+            return True
+        if word == "settings":
+            SettingsEditor(self).run(mid_hand=state is not None and not state.hand_over)
+            return True
+        if word == "undo":
+            self.undo()
+            return True
+        if word == "save":
+            path = parts[1] if len(parts) > 1 else self.config_path
+            try:
+                written = self.config.save(path)
+            except OSError as exc:
+                print(f"  ! could not write {path}: {exc}")
+                return True
+            self.config_path = str(written)
+            note = ("  (stacks as they were at the start of this hand -- save again "
+                    "afterwards to capture the result)") if self.state is not None else ""
+            print(f"  saved to {written}")
+            if note:
+                print(note)
             return True
         if word == "why":
-            if self.last_decision:
-                print(self.last_decision.report())
-            else:
-                print("  (nothing decided yet this hand)")
+            print(self.last_decision.report() if self.last_decision
+                  else "  (nothing decided yet this hand)")
             return True
         if word == "ranges":
+            if state is None:
+                print("  (no hand in progress)")
+                return True
             ranges = self.bot._villain_ranges(state)
             if not ranges:
                 print("  (no live opponents)")
@@ -4508,14 +5190,15 @@ class Session:
                       f"{hand_range.describe(16)}")
             return True
         if word == "reads":
-            for name in self.names:
-                if name != "HERO":
-                    print("  " + self.book.get(name).describe())
+            for index, seat in enumerate(self.config.seats):
+                if index != self.config.hero_index:
+                    print("  " + self.book.get(seat.name).describe())
             return True
         return False
 
     # ---------------------------------------------------------------- payout
-    def settle(self, state: GameState, order: Sequence[int]) -> None:
+    def settle(self, order: Sequence[int]) -> None:
+        state = self.state
         contesting = state.contesting_players()
         print()
         if len(contesting) == 1:
@@ -4523,40 +5206,60 @@ class Session:
             print(f"{winner.name} takes {chips(state.pot)} (everyone else folded)")
             winner.stack += state.pot
         else:
-            hands = self.collect_showdown(state, contesting)
-            self.award(state, hands)
+            self.award(self.collect_showdown(contesting))
         self.book.observe_hand(state)
         for seat, index in enumerate(order):
-            self.stacks[index] = state.players[seat].stack
+            self.config.seats[index].stack = state.players[seat].stack
+        for seat_config in self.config.seats:
+            if seat_config.name in self.pending_stacks:
+                seat_config.stack = self.pending_stacks.pop(seat_config.name)
+                print(f"  (applied your correction: {seat_config.name} "
+                      f"{chips(seat_config.stack)})")
+        self.pending_stacks.clear()
         print("\nstacks: " + "  ".join(
-            f"{self.names[i]} {self.stacks[i]:.2f}" for i in range(len(self.names))))
+            f"{seat.name} {seat.stack:.2f}" for seat in self.config.seats))
+        self.state = None
 
-    def collect_showdown(self, state: GameState, contesting) -> Dict[int, Optional[int]]:
+    def collect_showdown(self, contesting) -> Dict[int, Optional[int]]:
         """Ask for the cards that got shown; unknown hands are treated as losers."""
+        state = self.state
         print("showdown.")
         hands: Dict[int, Optional[int]] = {}
         for player in contesting:
             if player.is_hero:
                 hands[player.seat] = evaluate(player.hole + state.board)
-                print(f"  hero: {describe(hands[player.seat])}")
+                print(f"  {player.name}: {describe(hands[player.seat])}")
                 continue
-            cards = ask_cards(f"  {player.name}'s cards (enter to skip): ", 2, allow_blank=True)
+            cards = ask_cards(f"  {player.name}'s cards (enter if they did not show): ", 2,
+                              forbidden=self.seen_cards, allow_blank=True)
             if cards:
                 player.hole = cards
+                self.seen_cards.update(cards)
                 hands[player.seat] = evaluate(cards + state.board)
                 print(f"    {cards_pretty(cards)} -- {describe(hands[player.seat])}")
             else:
                 hands[player.seat] = None
-        unknown = [seat for seat, score in hands.items()
-                   if score is None and not state.players[seat].is_hero]
-        if len(unknown) == len(hands) - 1:
-            # Nobody showed: just ask who won rather than guessing.
-            answer = prompt("  did hero win? [y/N] ", "n")
-            if not answer.lower().startswith("y"):
-                hands[unknown[0]] = WINNING_SCORE
+        if all(score is None for seat, score in hands.items()
+               if not state.players[seat].is_hero):
+            # Nobody showed, so the cards cannot settle it: just ask.
+            if not ask_yes_no("  did you win the pot?", False):
+                winner = self.ask_winner(contesting)
+                hands[winner] = WINNING_SCORE
         return hands
 
-    def award(self, state: GameState, hands: Dict[int, Optional[int]]) -> None:
+    def ask_winner(self, contesting) -> int:
+        others = [p for p in contesting if not p.is_hero]
+        if len(others) == 1:
+            return others[0].seat
+        names = {p.name.lower(): p.seat for p in others}
+        while True:
+            raw = prompt(f"  who won ({'/'.join(p.name for p in others)}): ").lower()
+            if raw in names:
+                return names[raw]
+            print(f"  ! one of: {', '.join(p.name for p in others)}")
+
+    def award(self, hands: Dict[int, Optional[int]]) -> None:
+        state = self.state
         for pot in state.side_pots():
             eligible = [seat for seat in pot["eligible"] if hands.get(seat) is not None]
             if not eligible:
@@ -4570,29 +5273,97 @@ class Session:
             print(f"  {names} win {pot['amount']:.2f}")
 
 
+# ---------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m poker",
         description="A Texas Hold'em bot that plays by the book.  You feed it the "
                     "cards and the betting; it tells you what to do and why.")
-    parser.add_argument("--players", type=int, default=6, help="players at the table (2-10)")
-    parser.add_argument("--stack", type=float, default=100.0, help="starting stack in big blinds")
-    parser.add_argument("--bb", type=float, default=1.0, help="big blind")
-    parser.add_argument("--sb", type=float, default=0.0, help="small blind (default bb/2)")
-    parser.add_argument("--ante", type=float, default=0.0, help="ante per player")
-    parser.add_argument("--style", default="by-the-book", help="play style")
-    parser.add_argument("--seed", type=int, default=None, help="seed for the mixed strategies")
-    parser.add_argument("--trials", type=int, default=4000,
-                        help="Monte-Carlo trials per decision (higher = slower, steadier)")
+    parser.add_argument("--config", metavar="FILE",
+                        help="load the table from a settings file written by 'save'")
+    parser.add_argument("--no-setup", action="store_true",
+                        help="skip the setup questions and use the values below")
+    parser.add_argument("--players", type=int, help=f"players at the table ({MIN_PLAYERS}-{MAX_PLAYERS})")
+    parser.add_argument("--stack", type=float, help="starting stack for everyone")
+    parser.add_argument("--stacks", help="per-player stacks, comma separated, you first: 120,80,55")
+    parser.add_argument("--names", help="player names, comma separated, you first: me,Ana,Bo")
+    parser.add_argument("--bb", type=float, help="big blind")
+    parser.add_argument("--sb", type=float, help="small blind (defaults to half the big blind)")
+    parser.add_argument("--ante", type=float, help="ante per player")
+    parser.add_argument("--position", help="rotate (default), ask, or a label such as BTN")
+    parser.add_argument("--style", help=f"play style: {', '.join(sorted(STYLES))}")
+    parser.add_argument("--seed", type=int, help="seed for the mixed strategies")
+    parser.add_argument("--trials", type=int, help="Monte-Carlo trials per decision")
     return parser
+
+
+def config_from_args(args: argparse.Namespace) -> TableConfig:
+    """Build the table from a file and/or the command line."""
+    config = TableConfig.load(args.config) if args.config else TableConfig.default()
+
+    stacks = [float(x) for x in args.stacks.split(",")] if args.stacks else None
+    names = [n.strip() for n in args.names.split(",")] if args.names else None
+    count = args.players or (len(stacks) if stacks else None) or (len(names) if names else None)
+    if count is not None:
+        if not MIN_PLAYERS <= count <= MAX_PLAYERS:
+            raise ConfigError(f"a table needs {MIN_PLAYERS} to {MAX_PLAYERS} players, not {count}")
+        common = args.stack if args.stack is not None else (
+            config.hero.stack if config.seats else 100.0)
+        while len(config.seats) < count:
+            config.seats.append(Seat(f"P{len(config.seats)}", common))
+        del config.seats[count:]
+    if args.stack is not None:
+        for seat in config.seats:
+            seat.stack = args.stack
+    if stacks:
+        if len(stacks) != len(config.seats):
+            raise ConfigError(f"--stacks lists {len(stacks)} stacks for "
+                              f"{len(config.seats)} players")
+        for seat, value in zip(config.seats, stacks):
+            seat.stack = value
+    if names:
+        if len(names) != len(config.seats):
+            raise ConfigError(f"--names lists {len(names)} names for "
+                              f"{len(config.seats)} players")
+        for seat, value in zip(config.seats, names):
+            seat.name = value
+    if args.bb is not None:
+        config.big_blind = args.bb
+        if args.sb is None and not args.config:
+            config.small_blind = args.bb / 2
+    if args.sb is not None:
+        config.small_blind = args.sb
+    if args.ante is not None:
+        config.ante = args.ante
+    if args.position:
+        config.position_mode = (args.position if args.position in ("rotate", "ask")
+                                else args.position.upper())
+    if args.style:
+        config.style = args.style
+    if args.seed is not None:
+        config.seed = args.seed
+    if args.trials is not None:
+        config.trials = args.trials
+    return config
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    if not 2 <= args.players <= 10:
-        print("players must be between 2 and 10", file=sys.stderr)
+    try:
+        config = config_from_args(args)
+        if config.style not in STYLES:
+            raise ConfigError(f"unknown style {config.style!r}; "
+                              f"available: {', '.join(sorted(STYLES))}")
+        if not args.no_setup:
+            config = run_setup(config)
+        # Only the unfixable problems stop us here; being out of chips is
+        # poker, and the table deals with it when the session starts.
+        config.validate_structure()
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
-    session = Session(args)
+
+    session = Session(config, args.config or "poker-table.json")
     try:
         session.play()
     except SystemExit as exit_signal:

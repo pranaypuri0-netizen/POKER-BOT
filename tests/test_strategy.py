@@ -280,7 +280,7 @@ def test_style_profile_is_a_real_extension_point():
     numbers rather than by writing a second bot, so this checks that a profile
     change alone is enough to change what the bot does.
     """
-    from poker.strategy.base import BY_THE_BOOK, StyleProfile, get_style, register_style
+    from poker.strategy.base import BY_THE_BOOK, get_style, register_style
     from dataclasses import replace
 
     timid = register_style(replace(

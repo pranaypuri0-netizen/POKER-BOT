@@ -38,11 +38,59 @@ changing the package rather than editing `pokerbot.py` by hand.
 ```bash
 python3 pokerbot.py                    # the single-file version
 python3 -m poker                       # the package -- identical behaviour
-python3 -m poker --players 9 --stack 60
-python3 -m poker --seed 7              # reproducible mixed strategies
 python3 -m pytest -q                   # the test suite
 python3 tools/selfplay.py --hands 300 --opponent mixed    # play it against bots
 ```
+
+## Setting up your table
+
+Starting it asks about the game you are actually in -- how many players, what
+everyone has in front of them, the blinds, and where you are sitting.  Every
+question offers the current value, so pressing enter through it takes seconds.
+
+Skip the questions with `--no-setup`, or answer them up front:
+
+```bash
+python3 -m poker --players 9 --stack 200 --bb 2 --ante 0.25
+python3 -m poker --stacks 120,80,55 --names me,Ana,Bo    # you are always first
+python3 -m poker --position BTN        # rotate (default), ask, or a position
+python3 -m poker --config mytable.json # a table you saved earlier
+```
+
+| flag | what it sets |
+| --- | --- |
+| `--players N` | seats at the table (2-10) |
+| `--stack N` | the same stack for everyone |
+| `--stacks a,b,c` | a different stack per player, you first |
+| `--names a,b,c` | player names, you first |
+| `--bb` `--sb` `--ante` | the blinds (the small blind defaults to half the big one) |
+| `--position` | `rotate`, `ask`, or a position you stay in |
+| `--style` `--trials` `--seed` | how the bot plays and how hard it thinks |
+| `--config FILE` | load a saved table; flags still layer on top |
+| `--no-setup` | do not ask the setup questions |
+
+Nothing is fixed once you start.  Type `settings` at any prompt to change it:
+
+```
+settings> stack Ana 82.50      someone's chips were wrong
+settings> bb 4                 the blinds went up
+settings> add Sam 100          a new player sat down
+settings> remove Bo            and Bo left
+settings> sitout Ana           deal her out for a bit
+settings> me Ana               you moved seats
+settings> position CO          stay in the cutoff
+settings> save mytable.json    keep it for next time
+```
+
+Every edit is checked before it is applied, so the table can never end up in a
+state that is not a legal game -- and a correction typed in the middle of a hand
+is held back and applied once that hand settles, rather than being overwritten
+by the result.
+
+Two other things worth knowing at the table: `undo` takes back the last action
+you entered, which is what you want the moment you mistype an opponent's bet;
+and a card that is already in play this hand is refused rather than quietly
+producing a wrong recommendation.
 
 The bot drives the table itself: it knows the blinds, the positions, whose turn
 it is and which actions are legal, so all you type is what you see.
@@ -54,6 +102,8 @@ it is and which actions are legal, so all you type is what you see.
 | `r 12` | raise **to** 12, the way a poker room says it |
 | `allin` | the rest of the stack |
 | *enter* | on hero's turn, take the recommendation |
+| `undo` | take back the last action entered |
+| `settings` / `save` | change the table, write it to a file |
 | `why` / `ranges` / `reads` / `table` | reasoning, opponent ranges, stats, chip counts |
 
 ## How it decides
@@ -131,6 +181,7 @@ or cares where the cards came from.
 | `poker/ranges.py` | range notation, weighted combos, the 169-hand grid |
 | `poker/preflop_strength.py` | generated all-in equity table (see `tools/`) |
 | `poker/charts.py` | the preflop book |
+| `poker/config.py` | the table: players, stacks, blinds, position, validation |
 | `poker/board.py` | board texture, made hands, draws, blockers |
 | `poker/gamestate.py` | seats, streets, betting rules, side pots |
 | `poker/opponent.py` | VPIP/PFR/aggression reads, preflop range assignment |

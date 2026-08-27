@@ -16,6 +16,7 @@ Or just run the text interface::
 """
 
 from .cards import card_str, cards_str, parse_cards
+from .config import ConfigError, Seat, TableConfig
 from .evaluator import describe as describe_hand, evaluate
 from .equity import hand_equity
 from .gamestate import (
@@ -29,8 +30,8 @@ from .strategy.by_the_book import ByTheBookStrategy
 __version__ = "0.1.0"
 
 __all__ = [
-    "Action", "ActionKind", "BY_THE_BOOK", "ByTheBookStrategy", "Decision", "FLOP",
+    "Action", "ActionKind", "BY_THE_BOOK", "ByTheBookStrategy", "ConfigError", "Decision", "FLOP",
     "GameState", "HandRange", "OpponentBook", "PREFLOP", "PlayerModel",
-    "RIVER", "STREET_NAMES", "StyleProfile", "TURN", "card_str", "cards_str",
-    "describe_hand", "evaluate", "get_style", "hand_equity", "parse_cards",
+    "RIVER", "STREET_NAMES", "Seat", "StyleProfile", "TURN", "TableConfig", "card_str",
+    "cards_str", "describe_hand", "evaluate", "get_style", "hand_equity", "parse_cards",
 ]

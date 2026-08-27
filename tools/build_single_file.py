@@ -34,6 +34,7 @@ MODULES = [
     ("poker/strategy/base.py", "Play styles and decisions"),
     ("poker/strategy/engine.py", "The EV engine"),
     ("poker/strategy/by_the_book.py", "The by-the-book play style"),
+    ("poker/config.py", "Table configuration"),
     ("poker/cli.py", "Text interface"),
 ]
 
