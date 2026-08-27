@@ -43,12 +43,15 @@ class Action:
     amount: float = 0.0
 
     def __str__(self) -> str:
-        if self.kind in (ActionKind.BET, ActionKind.RAISE):
-            return f"{self.kind.name.lower()} to {self.amount:g}"
+        # The way a poker room says it: you "bet 5", but you "raise to 12".
+        if self.kind == ActionKind.BET:
+            return f"bet {chips(self.amount)}"
+        if self.kind == ActionKind.RAISE:
+            return f"raise to {chips(self.amount)}"
         if self.kind == ActionKind.CALL:
-            return f"call {self.amount:g}"
+            return f"call {chips(self.amount)}"
         if self.kind == ActionKind.POST:
-            return f"post {self.amount:g}"
+            return f"post {chips(self.amount)}"
         return self.kind.name.lower()
 
 
@@ -432,9 +435,11 @@ class GameState:
         for player in self.players:
             marker = "*" if player.is_hero else " "
             turn = "<" if player.seat == self.to_act else " "
+            dealer = "(D)" if player.seat == self.button_seat else "   "
             lines.append(
-                f" {marker}{turn} {player.position:<6} {player.name:<10} "
+                f" {marker}{turn} {player.position:<6}{dealer} {player.name:<10} "
                 f"stack {player.stack:7.2f}  in {player.total_committed:6.2f}  "
                 + ("folded" if player.folded else ("ALL-IN" if player.all_in else ""))
             )
+        lines.append("  * = you,  < = to act,  (D) = dealer button")
         return "\n".join(lines)

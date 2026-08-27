@@ -1988,12 +1988,15 @@ class Action:
     amount: float = 0.0
 
     def __str__(self) -> str:
-        if self.kind in (ActionKind.BET, ActionKind.RAISE):
-            return f"{self.kind.name.lower()} to {self.amount:g}"
+        # The way a poker room says it: you "bet 5", but you "raise to 12".
+        if self.kind == ActionKind.BET:
+            return f"bet {chips(self.amount)}"
+        if self.kind == ActionKind.RAISE:
+            return f"raise to {chips(self.amount)}"
         if self.kind == ActionKind.CALL:
-            return f"call {self.amount:g}"
+            return f"call {chips(self.amount)}"
         if self.kind == ActionKind.POST:
-            return f"post {self.amount:g}"
+            return f"post {chips(self.amount)}"
         return self.kind.name.lower()
 
 
@@ -2377,11 +2380,13 @@ class GameState:
         for player in self.players:
             marker = "*" if player.is_hero else " "
             turn = "<" if player.seat == self.to_act else " "
+            dealer = "(D)" if player.seat == self.button_seat else "   "
             lines.append(
-                f" {marker}{turn} {player.position:<6} {player.name:<10} "
+                f" {marker}{turn} {player.position:<6}{dealer} {player.name:<10} "
                 f"stack {player.stack:7.2f}  in {player.total_committed:6.2f}  "
                 + ("folded" if player.folded else ("ALL-IN" if player.all_in else ""))
             )
+        lines.append("  * = you,  < = to act,  (D) = dealer button")
         return "\n".join(lines)
 
 
@@ -4270,13 +4275,36 @@ class ByTheBookStrategy(Strategy):
 #
 # The rules that keep a table legal live in :meth:`TableConfig.validate`, so a
 # bad table is caught once, in one place, with a message that says how to fix it.
+#
+# Position is two separate questions, and keeping them separate is what stops
+# "I am on the button" from being heard as "put me on the button forever":
+#
+# * :attr:`TableConfig.button_index` says which *player* has the dealer button
+#   right now.  Naming your position just moves that button so you are sitting
+#   where you said, and the button carries on moving from there.
+# * :attr:`TableConfig.position_mode` says what happens between hands --
+#   ``"rotate"`` passes the button on like a real dealer, ``"fixed"`` keeps you
+#   in :attr:`TableConfig.fixed_position` for drilling one seat, and ``"ask"``
+#   asks you before every hand.
 
 MIN_PLAYERS = 2
 MAX_PLAYERS = 10
 
+#: What happens to your position between hands.
+POSITION_MODES = ("rotate", "fixed", "ask")
+
 
 class ConfigError(ValueError):
     """Raised when a table would not be a legal game."""
+
+
+def button_of(order: Sequence[int]) -> int:
+    """The seat holding the button in a seating order that starts at the blind.
+
+    The small blind leads the order, so the button is the seat behind it --
+    except heads-up, where the button *is* the small blind.
+    """
+    return order[0] if len(order) == 2 else order[-1]
 
 
 @dataclass
@@ -4311,11 +4339,18 @@ class TableConfig:
     #: Monte-Carlo trials per decision: higher is steadier and slower.
     trials: int = 4000
     seed: Optional[int] = None
-    #: "rotate" moves the button every hand; any position label ("BTN", "CO",
-    #: "SB", ...) keeps you there; "ask" asks before each hand.
+    #: What happens between hands: "rotate" passes the button on, "fixed" keeps
+    #: you in :attr:`fixed_position`, "ask" asks you before every hand.
     position_mode: str = "rotate"
-    #: Which of the playing seats posts the small blind next hand.
-    sb_pointer: int = 0
+    #: The position you are held in when ``position_mode`` is "fixed".
+    fixed_position: Optional[str] = None
+    #: Index into ``seats`` of the player holding the dealer button.  Anchored
+    #: to the *player*, not to a slot in a filtered list, so the button keeps
+    #: pointing at the same person when someone sits out or joins.
+    button_index: int = 0
+    #: True once you have said where you are sitting and that hand is still to
+    #: be dealt, so the rotation does not move the button out from under it.
+    button_pinned: bool = False
 
     # ------------------------------------------------------------- factories
     @classmethod
@@ -4348,6 +4383,15 @@ class TableConfig:
     def positions(self) -> List[str]:
         """Position labels for the players who are in the next hand."""
         return position_names(len(self.playing_indices()))
+
+    def position_labels(self) -> List[str]:
+        """As :meth:`positions`, but safe on a table nobody can be dealt into.
+
+        Settings are edited half-finished -- two players out of chips, a seat
+        being added -- and a position question must still be answerable then,
+        so this never raises the way :meth:`positions` would.
+        """
+        return position_names(max(len(self.playing_indices()), MIN_PLAYERS))
 
     # ------------------------------------------------------------ validation
     def validate(self) -> None:
@@ -4390,12 +4434,16 @@ class TableConfig:
             raise ConfigError("the ante cannot be negative")
         if self.trials < 50:
             raise ConfigError("trials below 50 would make the equity numbers meaningless")
-        if self.position_mode not in ("rotate", "ask"):
-            labels = position_names(max(len(self.playing_indices()), MIN_PLAYERS))
-            if self.position_mode not in labels:
-                raise ConfigError(
-                    f"{self.position_mode!r} is not a position at a {len(labels)}-handed table; "
-                    f"use one of {', '.join(labels)}, or 'rotate' / 'ask'")
+        if self.position_mode not in POSITION_MODES:
+            raise ConfigError(
+                f"{self.position_mode!r} is not a position mode; use "
+                f"{' / '.join(repr(mode) for mode in POSITION_MODES)}, or name a position "
+                f"({', '.join(self.position_labels())}) to say where you are sitting now")
+        if self.position_mode == "fixed" and not self.matches_position(self.fixed_position or ""):
+            raise ConfigError(
+                f"{self.fixed_position!r} is not a position at a "
+                f"{len(self.position_labels())}-handed table; use one of "
+                f"{', '.join(self.position_labels())}")
 
     def validate_playable(self) -> None:
         """Check the things that a rebuy or a seat change can fix."""
@@ -4436,28 +4484,112 @@ class TableConfig:
         if count < MIN_PLAYERS:
             raise ConfigError(f"only {count} player(s) can be dealt in")
 
-        wanted = hero_position or (self.position_mode
-                                   if self.position_mode not in ("rotate", "ask") else None)
+        wanted = hero_position or (self.fixed_position
+                                   if self.position_mode == "fixed" else None)
         # Hero may be broke or sitting out -- the table still has a seating
         # order, it just cannot be anchored on a player who is not in the hand.
         hero_slot = playing.index(self.hero_index) if self.hero_index in playing else None
         if wanted and hero_slot is not None:
-            labels = position_names(count)
-            if wanted not in labels:
-                raise ConfigError(
-                    f"{wanted!r} is not a position at a {count}-handed table; "
-                    f"use one of {', '.join(labels)}")
-            # Put hero on the seat that carries the position they asked for.
-            pointer = (hero_slot - labels.index(wanted)) % count
+            pointer = (hero_slot - self._label_index(wanted, count)) % count
         else:
-            pointer = self.sb_pointer % count
+            pointer = self._first_slot(playing)
         return [playing[(pointer + i) % count] for i in range(count)]
 
-    def advance_button(self) -> None:
-        """Move the blinds one seat on, the way a dealer would."""
+    def resolve_position(self, label: str, count: Optional[int] = None) -> str:
+        """The table's own spelling of ``label``, or a :class:`ConfigError`.
+
+        Heads-up the button and the small blind are one seat, written
+        "BTN/SB" -- but people type "BTN", so half a label matches too.
+        """
+        labels = position_names(count) if count else self.position_labels()
+        want = label.strip().upper().replace(" ", "")
+        if want in labels:
+            return want
+        for candidate in labels:
+            if want in candidate.split("/"):
+                return candidate
+        raise ConfigError(f"{label!r} is not a position at a {len(labels)}-handed table; "
+                          f"use one of {', '.join(labels)}")
+
+    def matches_position(self, label: str) -> bool:
+        """True when ``label`` names a seat at this table."""
+        try:
+            self.resolve_position(label)
+        except ConfigError:
+            return False
+        return True
+
+    def _label_index(self, label: str, count: int) -> int:
+        """Where ``label`` sits in the seating order at a ``count``-handed table."""
+        return position_names(count).index(self.resolve_position(label, count))
+
+    def _first_slot(self, playing: List[int]) -> int:
+        """Slot in ``playing`` that takes seat 0 of the hand.
+
+        Seat 0 posts the small blind, which is the live player one seat round
+        from the button -- except heads-up, where the button posts the small
+        blind and so takes seat 0 itself.  Seats that are not in the hand are
+        stepped over, exactly as a dealer steps over an empty chair.
+        """
+        total = len(self.seats)
+        if not total or not playing:
+            return 0
+        start = self.button_index % total
+        if len(playing) != 2:
+            start += 1
+        for step in range(total):
+            seat = (start + step) % total
+            if seat in playing:
+                return playing.index(seat)
+        return 0
+
+    def note_button(self, order: Sequence[int]) -> None:
+        """Remember who dealt ``order``, so rotation resumes from that seat.
+
+        A fixed position, or a position typed for one hand, moves the button
+        without going through :meth:`advance_button`.  Recording it here is what
+        stops the next rotation from carrying on from a seat nobody dealt.
+        """
+        if order:
+            self.button_index = button_of(order)
+            # The hand you asked to be seated for has now been dealt, so the
+            # button is free to move on again.
+            self.button_pinned = False
+
+    def seat_hero_at(self, label: str) -> None:
+        """Move the button so that you are in ``label`` for the next hand.
+
+        This is what naming a position means: you are telling the bot where you
+        are sitting *now*, not asking to be nailed there.  The button carries on
+        moving from here unless ``position_mode`` says otherwise.
+        """
         playing = self.playing_indices()
-        if playing:
-            self.sb_pointer = (self.sb_pointer + 1) % len(playing)
+        count = len(playing)
+        if count < MIN_PLAYERS:
+            raise ConfigError(f"only {count} player(s) can be dealt in")
+        if self.hero_index not in playing:
+            reason = "sitting out" if self.hero.sitting_out else "out of chips"
+            raise ConfigError(f"{self.hero.name} is not in the next hand -- {reason}")
+        pointer = (playing.index(self.hero_index) - self._label_index(label, count)) % count
+        self.button_index = button_of([playing[(pointer + i) % count] for i in range(count)])
+        self.button_pinned = True
+
+    def advance_button(self) -> None:
+        """Pass the button to the next live seat, the way a dealer would."""
+        if self.button_pinned:
+            # Someone has just said where they are sitting, and that answer is
+            # about the hand still to come -- moving now would answer it wrong.
+            self.button_pinned = False
+            return
+        playing = self.playing_indices()
+        total = len(self.seats)
+        if not playing or not total:
+            return
+        for step in range(1, total + 1):
+            seat = (self.button_index + step) % total
+            if seat in playing:
+                self.button_index = seat
+                return
 
     def hero_position(self, order: List[int]) -> str:
         """Hero's position in a seating order, or "" when not in the hand."""
@@ -4477,11 +4609,18 @@ class TableConfig:
             "trials": self.trials,
             "seed": self.seed,
             "position_mode": self.position_mode,
-            "sb_pointer": self.sb_pointer,
+            "fixed_position": self.fixed_position,
+            "button_index": self.button_index,
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TableConfig":
+        mode = str(data.get("position_mode", "rotate"))
+        fixed = data.get("fixed_position")
+        if mode not in POSITION_MODES:
+            # Files written before position was split in two stored a bare
+            # label to mean "keep me there", which is what "fixed" means now.
+            mode, fixed = "fixed", mode.upper()
         config = cls(
             seats=[Seat.from_dict(item) for item in data.get("seats", [])],
             hero_index=int(data.get("hero_index", 0)),
@@ -4491,9 +4630,17 @@ class TableConfig:
             style=str(data.get("style", "by-the-book")),
             trials=int(data.get("trials", 4000)),
             seed=data.get("seed"),
-            position_mode=str(data.get("position_mode", "rotate")),
-            sb_pointer=int(data.get("sb_pointer", 0)),
+            position_mode=mode,
+            fixed_position=str(fixed).upper() if fixed else None,
+            button_index=int(data.get("button_index", 0)),
         )
+        if "button_index" not in data and "sb_pointer" in data:
+            # The old pointer counted playing seats from the small blind.
+            playing = config.playing_indices()
+            if playing:
+                pointer = int(data["sb_pointer"]) % len(playing)
+                config.button_index = button_of(
+                    [playing[(pointer + i) % len(playing)] for i in range(len(playing))])
         if config.seed is not None:
             config.seed = int(config.seed)
         return config
@@ -4520,11 +4667,25 @@ class TableConfig:
             raise ConfigError(f"{source} is missing or has a bad setting: {exc}")
 
     # ------------------------------------------------------------------ view
+    def position_summary(self) -> str:
+        """One line saying where you are and what happens to that next hand."""
+        if self.position_mode == "fixed":
+            return f"held in the {self.fixed_position} every hand"
+        if self.position_mode == "ask":
+            return "asked before every hand"
+        playing = self.playing_indices()
+        if len(playing) < MIN_PLAYERS or self.hero_index not in playing:
+            return "the button moves every hand"
+        here = self.hero_position(self.hand_seat_order())
+        return f"you are in the {here} next hand, then the button moves on"
+
     def describe(self) -> str:
         """The whole table as a readable block -- what ``settings`` shows you."""
         playing = self.playing_indices()
         order = self.hand_seat_order() if len(playing) >= MIN_PLAYERS else []
-        del playing
+        # button_index can point at someone who is sitting out, so the button
+        # worth showing is the one the seating order actually implies.
+        button = button_of(order) if order else None
         labels = position_names(len(order)) if order else []
         position_of = {seat_index: labels[i] for i, seat_index in enumerate(order)}
 
@@ -4532,21 +4693,22 @@ class TableConfig:
             f"  blinds     {self.small_blind:g}/{self.big_blind:g}"
             + (f" with a {self.ante:g} ante" if self.ante else ""),
             f"  style      {self.style}",
-            f"  position   {self.position_mode}"
-            + ("  (button moves every hand)" if self.position_mode == "rotate" else ""),
+            f"  position   {self.position_mode} -- {self.position_summary()}",
             f"  thinking   {self.trials:,} trials per decision"
             + (f", seed {self.seed}" if self.seed is not None else ""),
             "",
-            f"  {'seat':<4} {'player':<14} {'stack':>10}  {'bb':>7}  position",
+            f"  {'seat':<4} {'player':<14} {'stack':>10}  {'bb':>7}  next hand",
         ]
         for index, seat in enumerate(self.seats):
             marker = "*" if index == self.hero_index else " "
             where = position_of.get(index, "sitting out" if seat.sitting_out else "no chips")
+            if index == button and index in position_of:
+                where += "  (D)"
             big_blinds = seat.stack / self.big_blind if self.big_blind else 0.0
             lines.append(f"  {marker}{index:<3} {seat.name:<14} {seat.stack:>10.2f}  "
                          f"{big_blinds:>6.1f}  {where}")
         lines.append("")
-        lines.append("  * = you")
+        lines.append("  * = you,  (D) = dealer button")
         return "\n".join(lines)
 
 
@@ -4578,27 +4740,29 @@ NEXT_STREET = {0: FLOP, 3: TURN, 4: RIVER}
 WINNING_SCORE = 1 << 30
 
 HELP = """
-at any prompt
-  help               this list
-  table              stacks, positions and the pot right now
-  settings           change players, stacks, blinds, position, style ...
-  undo               take back the last action entered this hand
-  why                the reasoning behind the last recommendation
-  ranges             what the bot thinks each opponent is holding
-  reads              opponent statistics gathered so far
-  save [file]        write the table settings to a file
-  quit               leave
+  ---- when it is someone's turn ----------------------------------------
+  f   fold          x   check         c   call        allin   the lot
+  b 5 | bet 5       bet 5 chips
+  r 12 | raise 12   raise TO 12 -- the total, the way a poker room says it
+  <enter>           on your turn only: take the bot's recommendation
 
-when it is someone's turn
-  f | fold           fold
-  x | check          check
-  c | call           call
-  b 5 | bet 5        bet 5
-  r 12 | raise 12    raise TO 12 (the total, the way a poker room says it)
-  allin              put the rest of the stack in
-  <enter>            on your turn only: take the bot's recommendation
+  sizes can be said any of these ways, wherever a number goes:
+    bet pot | bet 2/3 | bet half | bet 75%      off the pot
+    raise 3x                                    times the bet you face
+    bet 12bb                                    in big blinds
 
-cards are rank then suit, no spaces: As Kh Td 7c.  T is the ten.
+  ---- any time ---------------------------------------------------------
+  help              this list
+  table             stacks, positions, the button and the pot right now
+  why               the reasoning behind the last recommendation
+  ranges            what the bot thinks each opponent is holding
+  reads             opponent statistics gathered so far
+  undo              take back the last thing entered this hand
+  settings          change players, stacks, blinds, position, style ...
+  save [file]       write the table settings to a file
+  quit              leave
+
+  cards are rank then suit, no spaces: As Kh Td 7c.  T is the ten.
 """
 
 SETTINGS_HELP = """
@@ -4611,7 +4775,12 @@ SETTINGS_HELP = """
   add <name> [stack]      seat another player
   remove <player>         take a player off the table
   sitout <player>         deal them out;  sitin <player> deals them back
-  position <mode>         rotate | ask | a label such as BTN, CO, SB
+
+  position BTN            where you are sitting NOW -- the button keeps moving
+  position rotate         hand the button on every hand (the default)
+  position fixed BTN      deal you the button every hand, for drilling one seat
+  position ask            ask which position you are in before every hand
+
   style <name>            play style
   trials <n>              Monte-Carlo trials per decision
   seed <n> | seed off     make the mixed strategies repeatable
@@ -4640,7 +4809,9 @@ def ask_yes_no(text: str, default: bool = True) -> bool:
             return True
         if answer.startswith("n"):
             return False
-        print("  ! please answer y or n")
+        if answer in ("q", "quit", "exit"):
+            raise SystemExit("bye")
+        print("  ! please answer y or n (or 'quit' to stop)")
 
 
 def ask_number(text: str, default: float, minimum: float = 0.0,
@@ -4692,6 +4863,100 @@ def ask_cards(text: str, count: int, forbidden: Set[int] = frozenset(),
         return cards
 
 
+def seat_strip(state: GameState) -> str:
+    """The table in one line: who is where, in the order they act preflop.
+
+    Seeing the seats laid out is what makes the button visibly moving between
+    hands obvious, rather than something you have to take on trust.
+    """
+    cells = []
+    for player in state.players:
+        mark = "*" if player.is_hero else ""
+        button = "(D)" if player.seat == state.button_seat else ""
+        cells.append(f"{player.position}{button} {mark}{player.name} {chips(player.stack)}")
+    return "  " + " | ".join(cells)
+
+
+def apply_position(config: TableConfig, words: Sequence[str]) -> str:
+    """Set position from however it was typed.  Returns what it now does.
+
+    One parser for the setup question, the ``position`` setting and
+    ``--position``, because they are the same question asked three times::
+
+        rotate            the button moves every hand (the default)
+        BTN               you are on the button *now* -- and it keeps moving
+        fixed BTN         you stay on the button every hand
+        ask               ask which position you are in before every hand
+    """
+    if not words:
+        raise ConfigError("say a position (BTN, CO, ...), or rotate / fixed <POS> / ask")
+    head = words[0].strip().lower()
+    rest = [w for w in words[1:] if w.strip()]
+
+    if head in ("rotate", "rotating", "move", "moving"):
+        config.position_mode = "rotate"
+        if rest:
+            # "rotate BTN" reads as "start me on the button and keep moving".
+            config.seat_hero_at(rest[0])
+        return config.position_summary()
+    if head == "ask":
+        config.position_mode = "ask"
+        return config.position_summary()
+    if head in ("fixed", "fix", "stay", "static"):
+        if not rest:
+            raise ConfigError("say which position to hold you in, e.g. 'position fixed BTN'")
+        config.fixed_position = config.resolve_position(rest[0])
+        config.position_mode = "fixed"
+        return config.position_summary()
+
+    if not config.matches_position(head):
+        raise ConfigError(
+            f"{words[0]!r} is neither a position nor a mode.  positions: "
+            f"{', '.join(config.position_labels())}; modes: rotate, fixed <POS>, ask")
+    # A bare position is where you are sitting now, not a cage to keep you in.
+    config.position_mode = "rotate"
+    config.seat_hero_at(head)
+    return config.position_summary()
+
+
+#: Bet sizes people say out loud, as a fraction of the pot.
+POT_FRACTIONS = {
+    "pot": 1.0, "p": 1.0, "half": 0.5, "third": 1 / 3, "quarter": 0.25,
+    "1/2": 0.5, "1/3": 1 / 3, "2/3": 2 / 3, "1/4": 0.25, "3/4": 0.75, "overbet": 1.5,
+}
+
+
+def parse_amount(text: str, state: GameState, seat: int) -> Optional[float]:
+    """Read a bet size the way it gets said at a table.
+
+    A number is chips, but nobody thinks in chips all the time: ``pot`` and
+    ``2/3`` size off the pot, ``12bb`` counts blinds, and ``3x`` multiplies
+    the bet being faced -- the units the sizing was decided in.
+    """
+    word = text.strip().lower()
+    if not word:
+        return None
+    player = state.players[seat]
+    owed = state.to_call(seat)
+
+    if word in POT_FRACTIONS:
+        # A pot-sized bet is the pot *after* calling, plus that call.
+        return player.committed + owed + POT_FRACTIONS[word] * (state.pot + owed)
+    try:
+        if word.endswith("bb"):
+            return float(word[:-2]) * state.big_blind
+        if word.endswith("x"):
+            multiple = float(word[:-1])
+            base = state.current_bet or state.big_blind
+            return multiple * base
+        if word.endswith("%"):
+            fraction = float(word[:-1]) / 100
+            return player.committed + owed + fraction * (state.pot + owed)
+        return float(word)
+    except ValueError:
+        return None
+
+
 def parse_action(raw: str, state: GameState, seat: int) -> Optional[Action]:
     """Turn typed shorthand into an action, or ``None`` if it is not one."""
     parts = raw.replace(",", " ").split()
@@ -4700,10 +4965,9 @@ def parse_action(raw: str, state: GameState, seat: int) -> Optional[Action]:
     verb = parts[0].lower()
     amount = None
     if len(parts) > 1:
-        try:
-            amount = float(parts[1])
-        except ValueError:
-            print(f"  ! {parts[1]!r} is not an amount")
+        amount = parse_amount(parts[1], state, seat)
+        if amount is None:
+            print(f"  ! {parts[1]!r} is not an amount -- try 12, 3bb, 2.5x, pot or 2/3")
             return None
     player = state.players[seat]
     if verb in ("f", "fold"):
@@ -4716,21 +4980,80 @@ def parse_action(raw: str, state: GameState, seat: int) -> Optional[Action]:
         target = player.committed + player.stack
         kind = ActionKind.RAISE if state.current_bet > 0 else ActionKind.BET
         return Action(kind, target)
-    if verb in ("b", "bet", "r", "raise"):
+    if verb in ("b", "bet", "r", "raise") or verb in POT_FRACTIONS:
+        if verb in POT_FRACTIONS and amount is None:
+            amount = parse_amount(verb, state, seat)     # bare "pot" / "2/3"
         if amount is None:
-            print("  ! how much?  e.g. 'bet 5' or 'raise 12'")
+            print("  ! how much?  e.g. 'bet 5', 'raise 12', 'bet pot', 'raise 3x'")
             return None
         kind = ActionKind.RAISE if state.current_bet > 0 else ActionKind.BET
-        return Action(kind, amount)
+        return Action(kind, round(amount, 2))
     return None
 
 
 # --------------------------------------------------------------------- setup
+def setup_position(config: TableConfig) -> None:
+    """Ask where you are sitting, then whether that moves -- two questions.
+
+    They used to be one, and one question cannot hold both answers: people read
+    "your position" as "where am I sitting right now", typed BTN, and were then
+    dealt the button for the rest of their session.
+    """
+    labels = config.position_labels()
+    print(f"\n  positions at a {len(labels)}-handed table, blinds first:")
+    print(f"    {', '.join(labels)}")
+    here = here_now(config)
+    while True:
+        answer = prompt(f"  where are you sitting for the first hand? [{here or labels[-1]}]: ")
+        if not answer and here:
+            break
+        try:
+            config.seat_hero_at((answer or labels[-1]).upper())
+            here = here_now(config)
+            break
+        except ConfigError as exc:
+            print(f"  ! {exc}")
+            if not answer:
+                # Nowhere to seat anyone yet -- the stack questions will come
+                # back round, and position can be answered then.
+                return
+
+    print("  the button moves round the table between hands, like a real game.")
+    if ask_yes_no("  keep it moving?", config.position_mode != "fixed"):
+        config.position_mode = "rotate"
+        config.fixed_position = None
+        print(f"  you start in the {here}, and move round from there.")
+        return
+    config.position_mode = "fixed"
+    config.fixed_position = here
+    print(f"  you will be dealt the {here} every hand.")
+
+
+def here_now(config: TableConfig) -> str:
+    """Hero's position for the next hand, or "" if there is no next hand yet."""
+    try:
+        return config.hero_position(config.hand_seat_order())
+    except ConfigError:
+        return ""
+
+
 def run_setup(config: TableConfig) -> TableConfig:
-    """Ask for the table.  Every question offers the current value."""
+    """Ask for the table, until the answers describe a game that could be played."""
     print("\nsetting up the table -- press enter to keep the value in brackets\n")
     draft = copy.deepcopy(config)
+    while True:
+        setup_questions(draft)
+        problem = draft.problems()
+        if problem is None:
+            return draft
+        # Ask again from what was typed, not from scratch: re-entering nine
+        # stacks because one of them was a typo is nobody's idea of setup.
+        print(f"\n  ! {problem}")
+        print("  let us go through that again -- your answers are still here.\n")
 
+
+def setup_questions(draft: TableConfig) -> None:
+    """One pass of the setup questions, written straight into ``draft``."""
     count = int(ask_number("how many players (including you)", draft.player_count,
                            MIN_PLAYERS, MAX_PLAYERS, whole=True))
     common = draft.hero.stack if draft.seats else 100.0
@@ -4759,25 +5082,18 @@ def run_setup(config: TableConfig) -> TableConfig:
     draft.big_blind = ask_number("big blind", draft.big_blind, minimum=0.01)
     draft.ante = ask_number("ante per player (0 for none)", draft.ante, minimum=0.0)
 
-    labels = ", ".join(position_names(count))
-    print(f"  positions at a {count}-handed table: {labels}")
-    print("  'rotate' moves the button every hand; 'ask' asks each hand;")
-    print("  or name a position to stay there.")
-    mode = prompt(f"your position [{draft.position_mode}]: ", draft.position_mode)
-    draft.position_mode = mode if mode in ("rotate", "ask") else mode.upper()
+    setup_position(draft)
 
+    print()
     if ask_yes_no("change the bot's style or thinking time?", False):
         print(f"  styles: {', '.join(sorted(STYLES))}")
-        draft.style = prompt(f"  style [{draft.style}]: ", draft.style)
+        while True:
+            style = prompt(f"  style [{draft.style}]: ", draft.style)
+            if style in STYLES:
+                draft.style = style
+                break
+            print(f"  ! unknown style {style!r}; available: {', '.join(sorted(STYLES))}")
         draft.trials = int(ask_number("  trials per decision", draft.trials, 50, 60000, whole=True))
-
-    problem = draft.problems()
-    if problem:
-        print(f"\n  ! {problem}")
-        print("  let us go through that again.\n")
-        return run_setup(config)
-    print()
-    return draft
 
 
 class SettingsEditor:
@@ -4785,6 +5101,9 @@ class SettingsEditor:
 
     def __init__(self, session: "Session"):
         self.session = session
+
+    #: Commands that move seats about, and so cannot be run mid-hand.
+    SEATING = ("add", "remove", "me", "hero", "sitout", "sit-out", "sitin", "sit-in", "load")
 
     def run(self, mid_hand: bool) -> None:
         print("\ntable settings -- 'help' for the list, 'done' to go back")
@@ -4803,6 +5122,13 @@ class SettingsEditor:
                 continue
             if word == "show":
                 print(self.session.config.describe())
+                continue
+            if mid_hand and word in self.SEATING:
+                # settle() writes the result back through the seat order taken
+                # when the hand started, so moving a seat now would pay the
+                # wrong player.  Finish the hand first.
+                print(f"  ! {word!r} moves seats around, and a hand is in progress --"
+                      " finish it first, then change the table")
                 continue
             before = {seat.name: seat.stack for seat in self.session.config.seats}
             draft = copy.deepcopy(self.session.config)
@@ -4901,6 +5227,11 @@ class SettingsEditor:
             gone = draft.seats.pop(index)
             if index < draft.hero_index:
                 draft.hero_index -= 1
+            # Everyone behind the empty chair shuffles down one, and the button
+            # has to shuffle with them or it ends up in front of a stranger.
+            if index < draft.button_index:
+                draft.button_index -= 1
+            draft.button_index %= max(len(draft.seats), 1)
             return f"{gone.name} has left the table"
         if word in ("sitout", "sit-out"):
             need(1, "sitout <player>")
@@ -4910,11 +5241,9 @@ class SettingsEditor:
             need(1, "sitin <player>")
             draft.seats[find(args[0])].sitting_out = False
             return f"{args[0]} is back in"
-        if word in ("position", "pos"):
-            need(1, "position rotate | ask | BTN | CO | ...")
-            mode = args[0] if args[0] in ("rotate", "ask") else args[0].upper()
-            draft.position_mode = mode
-            return f"position: {mode}"
+        if word in ("position", "pos", "seat"):
+            need(1, "position <POS> | rotate | fixed <POS> | ask")
+            return "position: " + apply_position(draft, args)
         if word == "style":
             need(1, "style <name>")
             if args[0] not in STYLES:
@@ -4993,9 +5322,13 @@ class Session:
                 raise
             except KeyboardInterrupt:
                 print("\nhand abandoned -- the stacks are unchanged")
-            if self.config.position_mode == "rotate":
+                self.state = None
+            if self.config.position_mode != "fixed":
+                # The button has to move before we can say where you will be --
+                # and in "ask" mode it is what makes the offered default right.
                 self.config.advance_button()
-            if not ask_yes_no("\nanother hand?", True):
+            print(f"\nnext hand: {self.config.position_summary()}")
+            if not ask_yes_no("another hand?", True):
                 return
 
     def ensure_playable(self) -> bool:
@@ -5034,6 +5367,10 @@ class Session:
         if config.position_mode == "ask":
             hero_position = self.ask_position()
         order = config.hand_seat_order(hero_position)
+        # A fixed position, or one typed for this hand, puts the button
+        # somewhere the rotation did not: remember it so the next hand carries
+        # on from the seat that actually dealt this one.
+        config.note_button(order)
 
         state = GameState(
             [config.seats[i].stack for i in order],
@@ -5049,6 +5386,7 @@ class Session:
         print(f"hand #{self.hand_number}  --  you are {state.hero.name} in the "
               f"{state.hero.position} with {chips(state.hero.stack)} behind "
               f"({state.hero.stack / config.big_blind:.0f}bb)")
+        print(seat_strip(state))
         hole = ask_cards("your two cards (e.g. AhKd): ", 2)
         state.hero.hole = hole
         self.seen_cards.update(hole)
@@ -5077,12 +5415,16 @@ class Session:
         self.settle(order)
 
     def ask_position(self) -> str:
-        labels = position_names(len(self.config.playing_indices()))
+        labels = self.config.positions()
+        # The button has already moved on, so the obvious answer is the default.
+        suggestion = self.config.hero_position(self.config.hand_seat_order())
         while True:
-            raw = prompt(f"your position this hand ({'/'.join(labels)}): ").upper()
-            if raw in labels:
-                return raw
-            print(f"  ! pick one of: {', '.join(labels)}")
+            raw = prompt(f"your position this hand ({', '.join(labels)}) "
+                         f"[{suggestion}]: ", suggestion)
+            try:
+                return self.config.resolve_position(raw)
+            except ConfigError as exc:
+                print(f"  ! {exc}")
 
     def take_turn(self, seat: int) -> None:
         state = self.state
@@ -5096,15 +5438,26 @@ class Session:
             label = f"your move [{decision.label}]: "
         else:
             decision = None
+            # What the pot is and what it costs them, in front of you rather
+            # than somewhere back up the scroll.  Hero's own turn opens with
+            # the full report instead, which already says both.
             owed = state.to_call(seat)
-            hint = f"owes {chips(owed)}" if owed > 0 else "nothing to call"
-            label = f"{player.name} [{player.position}] ({hint}): "
+            hint = f"to call {chips(owed)}" if owed > 0 else "no bet to face"
+            board = f"  board {cards_pretty(state.board)}" if state.board else ""
+            print(f"  pot {chips(state.pot)}{board}")
+            label = (f"{player.name} [{player.position}] "
+                     f"{chips(player.stack)} behind, {hint}: ")
 
         while True:
             raw = prompt(label)
             if not raw:
                 if decision is None:
-                    continue          # a stray enter should not scold anyone
+                    # A stray enter should not scold anyone, but a blank line
+                    # on someone else's turn usually means "what were my
+                    # options again?" -- so answer that.
+                    print("  options: "
+                          + ", ".join(str(option) for option in state.legal_actions(seat)))
+                    continue
                 self.snapshot()
                 state.apply(decision.action, seat)
                 print(f"  {player.name}: {decision.action}")
@@ -5290,7 +5643,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bb", type=float, help="big blind")
     parser.add_argument("--sb", type=float, help="small blind (defaults to half the big blind)")
     parser.add_argument("--ante", type=float, help="ante per player")
-    parser.add_argument("--position", help="rotate (default), ask, or a label such as BTN")
+    parser.add_argument("--position", metavar="WHERE",
+                        help="where you are sitting now (BTN, CO, SB ...), or how position "
+                             "works: 'rotate' (default), 'fixed BTN' to stay put, 'ask'")
     parser.add_argument("--style", help=f"play style: {', '.join(sorted(STYLES))}")
     parser.add_argument("--seed", type=int, help="seed for the mixed strategies")
     parser.add_argument("--trials", type=int, help="Monte-Carlo trials per decision")
@@ -5336,8 +5691,9 @@ def config_from_args(args: argparse.Namespace) -> TableConfig:
     if args.ante is not None:
         config.ante = args.ante
     if args.position:
-        config.position_mode = (args.position if args.position in ("rotate", "ask")
-                                else args.position.upper())
+        # "--position fixed BTN" arrives as one word from a shell, so accept
+        # either separator.
+        apply_position(config, args.position.replace(":", " ").split())
     if args.style:
         config.style = args.style
     if args.seed is not None:
@@ -5369,6 +5725,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit as exit_signal:
         if exit_signal.code and isinstance(exit_signal.code, str):
             print(exit_signal.code)
+    except KeyboardInterrupt:
+        # Ctrl-C between hands should leave the way 'quit' does, not with a
+        # stack trace over the table you were reading.
+        print("\nbye")
     return 0
 
 

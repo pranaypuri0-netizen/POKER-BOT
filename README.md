@@ -53,7 +53,7 @@ Skip the questions with `--no-setup`, or answer them up front:
 ```bash
 python3 -m poker --players 9 --stack 200 --bb 2 --ante 0.25
 python3 -m poker --stacks 120,80,55 --names me,Ana,Bo    # you are always first
-python3 -m poker --position BTN        # rotate (default), ask, or a position
+python3 -m poker --position BTN        # you are on the button right now
 python3 -m poker --config mytable.json # a table you saved earlier
 ```
 
@@ -64,7 +64,7 @@ python3 -m poker --config mytable.json # a table you saved earlier
 | `--stacks a,b,c` | a different stack per player, you first |
 | `--names a,b,c` | player names, you first |
 | `--bb` `--sb` `--ante` | the blinds (the small blind defaults to half the big one) |
-| `--position` | `rotate`, `ask`, or a position you stay in |
+| `--position` | where you are sitting now (see below) |
 | `--style` `--trials` `--seed` | how the bot plays and how hard it thinks |
 | `--config FILE` | load a saved table; flags still layer on top |
 | `--no-setup` | do not ask the setup questions |
@@ -78,14 +78,46 @@ settings> add Sam 100          a new player sat down
 settings> remove Bo            and Bo left
 settings> sitout Ana           deal her out for a bit
 settings> me Ana               you moved seats
-settings> position CO          stay in the cutoff
+settings> position CO          you are in the cutoff this hand
 settings> save mytable.json    keep it for next time
 ```
 
 Every edit is checked before it is applied, so the table can never end up in a
 state that is not a legal game -- and a correction typed in the middle of a hand
 is held back and applied once that hand settles, rather than being overwritten
-by the result.
+by the result.  Changes that move seats around (`add`, `remove`, `me`, `sitout`)
+wait until the hand finishes, because the hand in progress is paying out to the
+seats it was dealt to.
+
+## Where you are sitting
+
+Position is two questions, not one, and `--position` / `settings> position`
+answer either:
+
+| you type | what it means |
+| --- | --- |
+| `position BTN` | you are on the button **right now** -- and it keeps moving |
+| `position rotate` | pass the button on every hand (the default) |
+| `position fixed BTN` | deal you the button every hand, for drilling one seat |
+| `position ask` | ask which position you are in before every hand |
+
+Naming a position seats you there for the next hand and then the button carries
+on round the table, the way it does in a real game -- being dealt the same seat
+every hand is something you have to ask for with `fixed`.
+
+The button is tracked by *player*, not by a count of seats, so it stays with the
+person holding it when someone sits out, busts or joins: they are stepped over
+the way a dealer steps over an empty chair, and they get the button back in
+their turn.  Each hand starts with the seating laid out so you can see it move:
+
+```
+hand #4  --  you are me in the HJ with 98 behind (98bb)
+  SB P3 98.5 | BB P4 99 | UTG P5 100 | HJ *me 98 | CO P1 101.5 | BTN(D) P2 99.5
+
+...
+
+next hand: you are in the UTG next hand, then the button moves on
+```
 
 Two other things worth knowing at the table: `undo` takes back the last action
 you entered, which is what you want the moment you mistype an opponent's bet;
@@ -101,6 +133,9 @@ it is and which actions are legal, so all you type is what you see.
 | `b 5` | bet 5 |
 | `r 12` | raise **to** 12, the way a poker room says it |
 | `allin` | the rest of the stack |
+| `bet pot` / `bet 2/3` / `bet 75%` | sized off the pot |
+| `raise 3x` | three times the bet being faced |
+| `bet 12bb` | counted in big blinds |
 | *enter* | on hero's turn, take the recommendation |
 | `undo` | take back the last action entered |
 | `settings` / `save` | change the table, write it to a file |

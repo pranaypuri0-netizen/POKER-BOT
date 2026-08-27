@@ -73,9 +73,32 @@ def test_zero_small_blind_is_respected():
     assert parse(["--bb", "2", "--sb", "0"]).small_blind == 0.0
 
 
-def test_position_flag_accepts_any_case():
-    assert parse(["--position", "btn"]).position_mode == "BTN"
+def test_position_flag_seats_you_without_pinning_you():
+    named = parse(["--position", "btn"])
+    assert named.position_mode == "rotate"        # naming a seat is not a cage
+    assert named.hero_position(named.hand_seat_order()) == "BTN"
+    named.note_button(named.hand_seat_order())
+    named.advance_button()
+    assert named.hero_position(named.hand_seat_order()) == "CO"
+
     assert parse(["--position", "rotate"]).position_mode == "rotate"
+    assert parse(["--position", "ask"]).position_mode == "ask"
+
+
+def test_position_flag_can_still_pin_you_when_you_ask_it_to():
+    for spelling in ("fixed:BTN", "fixed btn"):
+        pinned = parse(["--position", spelling])
+        assert pinned.position_mode == "fixed"
+        assert pinned.fixed_position == "BTN"
+        pinned.advance_button()
+        assert pinned.hero_position(pinned.hand_seat_order()) == "BTN"
+
+
+def test_position_flag_rejects_nonsense():
+    with pytest.raises(ConfigError, match="neither a position nor a mode"):
+        parse(["--position", "middle"])
+    with pytest.raises(ConfigError, match="which position"):
+        parse(["--position", "fixed"])
 
 
 def test_mismatched_lists_are_rejected_clearly():
@@ -150,7 +173,11 @@ def test_settings_can_change_every_part_of_the_table():
     assert change("ante 0.25").ante == 0.25
     assert change("name Ana Beth").seats[1].name == "Beth"
     assert change("me Ana").hero.name == "Ana"
-    assert change("position BTN").position_mode == "BTN"
+    seated = change("position BTN")
+    assert seated.position_mode == "rotate"
+    assert seated.hero_position(seated.hand_seat_order()) == "BTN"
+    assert change("position ask").position_mode == "ask"
+    assert change("position fixed CO").fixed_position == "CO"
     assert change("trials 900").trials == 900
     assert change("seed 7").seed == 7
     assert change("seed off").seed is None
@@ -321,3 +348,151 @@ def test_edits_between_hands_need_no_correction_step(monkeypatch, capsys):
     edit.run(mid_hand=False)
     assert session.config.seats[1].stack == 250
     assert session.pending_stacks == {}
+
+
+# --------------------------------------------------------------- rotation
+def test_position_moves_between_hands(monkeypatch, capsys):
+    """The bug this replaces: you named a seat and were dealt it forever."""
+    lines = [
+        "AsAd", "f", "f", "f", "f", "f", "y",     # hand 1: you fold the button
+        "AsAd", "f", "f", "f", "f", "f", "y",     # hand 2
+        "AsAd", "f", "f", "f", "f", "f", "n",     # hand 3
+    ]
+    drive(monkeypatch, capsys, lines)
+    assert cli.main(["--no-setup", "--position", "BTN", "--trials", "300"]) == 0
+    out = capsys.readouterr().out
+    assert "hand #1  --  you are HERO in the BTN" in out
+    assert "hand #2  --  you are HERO in the CO" in out
+    assert "hand #3  --  you are HERO in the HJ" in out
+
+
+def test_a_fixed_position_still_holds_you_there(monkeypatch, capsys):
+    lines = ["AsAd", "f", "f", "f", "f", "f", "y",
+             "AsAd", "f", "f", "f", "f", "f", "n"]
+    drive(monkeypatch, capsys, lines)
+    assert cli.main(["--no-setup", "--position", "fixed:BTN", "--trials", "300"]) == 0
+    out = capsys.readouterr().out
+    assert "hand #1  --  you are HERO in the BTN" in out
+    assert "hand #2  --  you are HERO in the BTN" in out
+
+
+def test_the_hand_header_shows_the_seats_and_the_button(monkeypatch, capsys):
+    # Three handed the button acts first preflop, so you fold, then the blinds.
+    drive(monkeypatch, capsys, ["AsAd", "f", "f", "n"])
+    assert cli.main(["--no-setup", "--position", "BTN", "--players", "3",
+                     "--trials", "300"]) == 0
+    out = capsys.readouterr().out
+    assert "BTN(D) *HERO" in out                  # you have the button ...
+    assert "next hand: you are in the BB" in out  # ... and it is about to move
+
+
+def test_setup_asks_where_you_sit_and_whether_that_moves(monkeypatch, capsys):
+    lines = [
+        "6", "me", "y", "100",        # players, name, one stack for everyone
+        "0.5", "1", "0",              # blinds and ante
+        "CO", "y",                    # sitting in the cutoff, keep it moving
+        "n",                          # leave the style alone
+    ]
+    drive(monkeypatch, capsys, lines)
+    config = cli.run_setup(TableConfig.default(6, 100.0))
+    assert config.position_mode == "rotate"
+    assert config.hero_position(config.hand_seat_order()) == "CO"
+    assert "you start in the CO, and move round from there" in capsys.readouterr().out
+
+
+def test_setup_keeps_your_answers_when_the_table_is_not_legal(monkeypatch, capsys):
+    """A typo in one answer must not throw away the other eight."""
+    lines = [
+        "6", "me", "y", "100", "5", "1", "0", "BTN", "y", "n",   # sb 5 > bb 1
+        "", "", "y", "", "0.5", "", "", "", "", "n",             # fix just the sb
+    ]
+    drive(monkeypatch, capsys, lines)
+    config = cli.run_setup(TableConfig.default(6, 100.0))
+    assert (config.small_blind, config.big_blind) == (0.5, 1.0)
+    assert config.hero.name == "me"          # the name typed first pass survived
+    assert "your answers are still here" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------- bet sizing
+def sizing_state():
+    from poker.gamestate import Action, ActionKind, GameState
+    state = GameState([100] * 6, small_blind=0.5, big_blind=1.0, hero_seat=5)
+    state.apply(Action(ActionKind.RAISE, 3.0), 2)      # UTG opens to 3
+    state.apply(Action(ActionKind.FOLD), 3)
+    state.apply(Action(ActionKind.FOLD), 4)
+    return state
+
+
+@pytest.mark.parametrize("typed, expected", [
+    ("raise 12", 12.0),        # chips, as always
+    ("raise pot", 10.5),       # call the 3, then bet the 10.5 that makes
+    ("raise 3x", 9.0),         # three times the bet being faced
+    ("raise 12bb", 12.0),      # counted in blinds
+    ("raise 100%", 10.5),      # the same as 'pot'
+])
+def test_bet_sizes_can_be_said_the_way_a_table_says_them(typed, expected):
+    state = sizing_state()
+    action = cli.parse_action(typed, state, 5)
+    assert action.amount == pytest.approx(expected)
+    assert state.is_legal(5, action)
+
+
+def test_a_size_that_is_not_a_size_is_reported(capsys):
+    assert cli.parse_action("raise lots", sizing_state(), 5) is None
+    assert "try 12, 3bb" in capsys.readouterr().out
+
+
+# -------------------------------------------------------- settings guards
+def test_seating_changes_wait_until_the_hand_is_over(monkeypatch, capsys):
+    """Moving a seat mid-hand would pay the result to the wrong player."""
+    session = cli.Session(TableConfig.default(4, 100.0))
+    edit = cli.SettingsEditor(session)
+    drive(monkeypatch, capsys, ["remove P1", "done"])
+    edit.run(mid_hand=True)
+    assert session.config.player_count == 4               # nothing moved
+    assert "finish it first" in capsys.readouterr().out
+
+
+def test_removing_a_player_carries_the_button_with_the_table():
+    session = cli.Session(TableConfig.default(4, 100.0))
+    session.config.seat_hero_at("BTN")                    # hero deals
+    before = session.config.seats[session.config.button_index].name
+    draft = copy.deepcopy(session.config)
+    cli.SettingsEditor(session).apply(draft, "remove P1")
+    draft.validate()
+    assert draft.seats[draft.button_index].name == before
+
+
+def test_heads_up_accepts_either_half_of_the_shared_label():
+    """Heads-up the button and the blind are one seat, but nobody types "BTN/SB"."""
+    for typed in ("BTN", "sb", "BTN/SB"):
+        config = parse(["--players", "2", "--position", typed])
+        assert config.hero_position(config.hand_seat_order()) == "BTN/SB"
+    config = parse(["--players", "2", "--position", "BB"])
+    assert config.hero_position(config.hand_seat_order()) == "BB"
+
+
+def test_asking_each_hand_offers_the_rotated_seat(monkeypatch, capsys):
+    lines = ["", "AsAd", "f", "f", "y",      # take the offered position, fold
+             "", "AsAd", "f", "f", "n"]      # take it again next hand
+    drive(monkeypatch, capsys, lines)
+    assert cli.main(["--no-setup", "--players", "3", "--position", "ask",
+                     "--trials", "300"]) == 0
+    out = capsys.readouterr().out
+    assert "hand #1  --  you are HERO in the BTN" in out
+    assert "hand #2  --  you are HERO in the BB" in out
+
+
+def test_a_position_typed_mid_hand_applies_to_the_next_one(monkeypatch, capsys):
+    """Saying where you sit must not be undone by the rotation that follows."""
+    lines = [
+        "AsAd",
+        "settings", "position SB", "done",        # you have moved seats
+        "f", "f", "f", "f", "f", "y",             # play the hand out
+        "AsAd", "f", "f", "f", "f", "f", "n",
+    ]
+    drive(monkeypatch, capsys, lines)
+    assert cli.main(["--no-setup", "--position", "BTN", "--trials", "300"]) == 0
+    out = capsys.readouterr().out
+    assert "hand #1  --  you are HERO in the BTN" in out    # already dealt
+    assert "hand #2  --  you are HERO in the SB" in out     # what you asked for
